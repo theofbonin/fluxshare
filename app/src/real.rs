@@ -49,7 +49,12 @@ enum AudioSrc {
     /// Every app except FluxShare.
     AllApps,
     /// All processes named `name`; `others` = pids of the other listed apps.
-    App { name: String, pids: Vec<u32>, others: Vec<u32> },
+    App {
+        name: String,
+        pids: Vec<u32>,
+        #[cfg_attr(windows, allow(dead_code))] // Windows captures by process tree instead
+        others: Vec<u32>,
+    },
 }
 
 impl AudioSrc {
@@ -98,6 +103,9 @@ struct State {
     /// Apps offered in the audio picker (one row per name, these are all their processes).
     audio_apps: Vec<capture::AudioApp>,
     manual_window_audio: bool,
+    /// Windows: sources offered in our picker (kind, list), kept until the pick finishes.
+    #[cfg(windows)]
+    sources: Option<(capture::SourceKind, Vec<capture::Source>)>,
     share: Option<Share>,
     watching: Option<Watching>,
     view_size: (u32, u32),
@@ -132,6 +140,8 @@ impl Backend for RealBackend {
             pending_window: None,
             audio_apps: Vec::new(),
             manual_window_audio: manual_window_audio(),
+            #[cfg(windows)]
+            sources: None,
             share: None,
             watching: None,
             view_size: (0, 0),
@@ -252,6 +262,20 @@ impl State {
                 }
             }
             UiCommand::CancelShareWindow => self.pending_window = None,
+            #[cfg(windows)]
+            UiCommand::PickSource(id) => {
+                let (Some(epoch), Some((kind, list))) = (self.picking, &self.sources) else { return };
+                if list.iter().any(|s| s.id == id) {
+                    self.spawn_pick(epoch, *kind, Some(id));
+                } else {
+                    self.picking = None;
+                }
+            }
+            #[cfg(windows)]
+            UiCommand::CancelSourcePick => {
+                self.picking = None;
+                self.sources = None;
+            }
             UiCommand::StopShare => self.stop_share().await,
             UiCommand::Watch(identity) => self.watch(identity).await,
             UiCommand::StopWatch => self.stop_watch(),
@@ -648,18 +672,35 @@ impl State {
                 };
                 match kind {
                     capture::SourceKind::Screen => {
+                        #[cfg(not(windows))]
                         save_restore_token(kind, cap.restore_token());
                         self.start_share(cap, AudioSrc::None).await;
                     }
                     capture::SourceKind::Window if !self.manual_window_audio => {
+                        // Windows knows the window's process: capture its process tree.
+                        #[cfg(windows)]
+                        let src = match cap.pid() {
+                            Some(pid) => {
+                                let name = self
+                                    .sources
+                                    .take()
+                                    .and_then(|(_, l)| l.into_iter().find(|s| s.pid == pid))
+                                    .map_or_else(|| "window".to_owned(), |s| s.app_name);
+                                AudioSrc::App { name, pids: vec![pid], others: vec![] }
+                            }
+                            None => AudioSrc::AllApps,
+                        };
                         // One app playing: just that app. Otherwise: everything except us.
-                        let apps = audio_apps(capture::playing_audio_apps).await;
-                        let mut names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-                        names.sort_unstable();
-                        names.dedup();
-                        let src = match names[..] {
-                            [one] => AudioSrc::app(&apps, one),
-                            _ => AudioSrc::AllApps,
+                        #[cfg(not(windows))]
+                        let src = {
+                            let apps = audio_apps(capture::playing_audio_apps).await;
+                            let mut names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+                            names.sort_unstable();
+                            names.dedup();
+                            match names[..] {
+                                [one] => AudioSrc::app(&apps, one),
+                                _ => AudioSrc::AllApps,
+                            }
                         };
                         self.start_share(cap, src).await;
                     }
@@ -701,9 +742,47 @@ impl State {
         self.pending_window = None;
         let epoch = self.next_epoch();
         self.picking = Some(epoch);
+        #[cfg(windows)]
+        {
+            // No system picker on Windows: offer our own list (a single screen is used directly).
+            let list = match capture::list_sources(kind) {
+                Ok(l) if !l.is_empty() => l,
+                Ok(_) => {
+                    self.picking = None;
+                    return self.ui.send(Ev::Error("Nothing to share was found.".into()));
+                }
+                Err(e) => {
+                    self.picking = None;
+                    return self.ui.send(Ev::Error(format!("Listing sources failed: {e:#}")));
+                }
+            };
+            if kind == capture::SourceKind::Screen && list.len() == 1 {
+                return self.spawn_pick(epoch, kind, Some(list[0].id.clone()));
+            }
+            let title = match kind {
+                capture::SourceKind::Screen => "Share which screen?",
+                capture::SourceKind::Window => "Share which window?",
+            };
+            let sources = list
+                .iter()
+                .map(|s| {
+                    let title = if s.app_name.is_empty() { s.title.clone() } else { format!("{} — {}", s.app_name, s.title) };
+                    crate::backend::SourceInfo { id: s.id.clone(), title }
+                })
+                .collect();
+            self.sources = Some((kind, list));
+            self.ui.send(Ev::Sources { title: title.into(), sources });
+        }
+        #[cfg(not(windows))]
+        {
+            // Window shares always show the system picker; only screens reuse the last choice.
+            let token = if kind == capture::SourceKind::Screen { load_restore_token(kind) } else { None };
+            self.spawn_pick(epoch, kind, token);
+        }
+    }
+
+    fn spawn_pick(&self, epoch: u64, kind: capture::SourceKind, token: Option<String>) {
         let tx = self.tx.clone();
-        // Window shares always show the system picker; only screens reuse the last choice.
-        let token = if kind == capture::SourceKind::Screen { load_restore_token(kind) } else { None };
         tokio::spawn(async move {
             let res = capture::pick(kind, token).await;
             let _ = tx.send(Internal::Picked(epoch, kind, res));
@@ -723,6 +802,9 @@ impl State {
             Ok(h) => h,
             Err(e) => return self.ui.send(Ev::Error(format!("Could not publish the stream: {e:#}"))),
         };
+        // Windows: downscale on the GPU before the frame is read back.
+        #[cfg(windows)]
+        cap.set_max_size(width, height);
         let video = handle.clone();
         let started = cap.start(fps, move |f| {
             let format = if f.bgra { PixelFormat::Bgra } else { PixelFormat::Bgrx };
@@ -744,6 +826,8 @@ impl State {
         if let Some(gw) = &self.gw {
             gw.set_streaming(true);
         }
+        #[cfg(windows)]
+        capture::set_streaming_priority(true);
 
         let epoch = self.next_epoch();
         let (stop, stop_rx) = oneshot::channel::<()>();
@@ -770,6 +854,8 @@ impl State {
     async fn stop_share(&mut self) {
         let Some(share) = self.share.take() else { return };
         drop(share); // stops capture + audio
+        #[cfg(windows)]
+        capture::set_streaming_priority(false);
         if let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) {
             call.stop_share().await;
         }
@@ -900,7 +986,11 @@ fn start_audio(src: &AudioSrc, share: ShareHandle) -> Option<anyhow::Result<capt
     Some(match src {
         AudioSrc::None => return None,
         AudioSrc::App { pids, .. } if pids.len() == 1 => capture::capture_app_audio(pids[0], push),
+        // Windows captures whole process trees (browsers included), so one PID is enough.
+        #[cfg(windows)]
+        AudioSrc::App { pids, .. } => capture::capture_app_audio(pids[0], push),
         // Several processes with that name (e.g. one per sound): everything but the other apps.
+        #[cfg(not(windows))]
         AudioSrc::App { others, .. } => {
             let exclude: Vec<u32> = others.iter().copied().chain([me]).collect();
             capture::capture_all_audio_except(&exclude, push)
@@ -923,7 +1013,14 @@ fn api_message(e: &anyhow::Error) -> String {
 }
 
 // ---- portal restore tokens: ~/.config/fluxshare/restore-{screen,window} ----
+// (Windows: settings in %APPDATA%\fluxshare\; no restore tokens, our own picker is shown.)
 
+#[cfg(windows)]
+fn config_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA").filter(|v| !v.is_empty())?).join("fluxshare"))
+}
+
+#[cfg(not(windows))]
 fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -932,6 +1029,7 @@ fn config_dir() -> Option<PathBuf> {
     Some(base.join("fluxshare"))
 }
 
+#[cfg(not(windows))]
 fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
     let name = match kind {
         capture::SourceKind::Screen => "restore-screen",
@@ -958,6 +1056,7 @@ fn save_manual_window_audio(on: bool) {
     }
 }
 
+#[cfg(not(windows))]
 fn load_restore_token(kind: capture::SourceKind) -> Option<String> {
     let t = std::fs::read_to_string(restore_path(kind)?).ok()?;
     let t = t.trim();
@@ -965,6 +1064,7 @@ fn load_restore_token(kind: capture::SourceKind) -> Option<String> {
 }
 
 /// Restore tokens are single use: save the new one after every pick.
+#[cfg(not(windows))]
 fn save_restore_token(kind: capture::SourceKind, token: Option<String>) {
     let Some(path) = restore_path(kind) else { return };
     let res = match token {

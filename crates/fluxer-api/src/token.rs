@@ -1,9 +1,16 @@
-//! Token storage in `~/.config/fluxshare/token` (mode 0600).
+//! Token storage in `~/.config/fluxshare/token` (mode 0600); Windows: `%APPDATA%\fluxshare\token`.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
+#[cfg(windows)]
+fn token_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(base).join("fluxshare").join("token"))
+}
+
+#[cfg(not(windows))]
 fn token_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())

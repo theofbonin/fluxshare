@@ -1,7 +1,7 @@
 # capture
 
 Screen/window capture via xdg-desktop-portal ScreenCast (`ashpd`) + PipeWire (`pipewire` 0.10),
-and per-app audio capture. Linux only; Windows has stubs that return errors.
+and per-app audio capture. Windows: see "Windows" at the end.
 
 ## API (as in ARCHITECTURE.md, plus these details)
 
@@ -66,3 +66,30 @@ and there is no buffering or IPC layer.
   restore token. A second run should skip the picker.
 
 Build deps: `libpipewire-0.3-dev libspa-0.2-dev libclang-dev`.
+
+## Windows (`src/windows/`)
+
+Same API, plus Windows-only items: `Source`, `list_sources(kind)`, `Capture::pid()`,
+`Capture::set_max_size(w, h)` and `set_streaming_priority(on)`.
+
+- `list_sources(kind)`: monitors (main first, id `m:<HMONITOR>`) or top-level windows (visible,
+  titled, un-owned, not tool windows, not cloaked, not ours; id `w:<HWND>`) with title, exe name
+  and PID. `pick(kind, Some(id))` opens one; `pick(Screen, None)` = main monitor.
+  `restore_token()` returns the id.
+- Video: Windows.Graphics.Capture, free-threaded frame pool (2 BGRA buffers) on our own D3D11
+  device. The WGC callback only copies the frame into our texture; a `fluxshare-capture` thread
+  delivers the newest one at most `max_fps` times per second (also the last frame of a burst).
+  With `set_max_size`, frames are scaled on the GPU (D3D11 video processor) before the staging
+  readback; if the driver lacks it, full-size frames are sent (media scales on the CPU).
+  Cursor on, border off (Win 11), `MinUpdateInterval` = 1/fps (Win 11 24H2). `ended()` fires when
+  the window closes. `size()` follows resizes (the frame pool is recreated).
+- Audio: WASAPI process loopback (from Fluxer's `win-process-loopback`). `capture_app_audio(pid)`
+  = INCLUDE mode on the process tree; a browser child process is moved up to the browser's main
+  process. `capture_all_audio_except` = EXCLUDE mode on our own PID (Windows can exclude only one
+  tree, other PIDs are ignored). 48 kHz stereo i16 via `AUTOCONVERTPCM`, one WASAPI packet per
+  callback (~10 ms). Capture thread registered with MMCSS "Audio".
+  `list_audio_apps`/`playing_audio_apps` enumerate audio sessions of all active output devices.
+- `set_streaming_priority(true/false)`: process ABOVE_NORMAL, GPU scheduling priority HIGH
+  (`D3DKMTSetProcessSchedulingPriorityClass`), display kept on; restored on `false`.
+  `FLUXSHARE_NO_PRIORITY=1` disables it.
+- Check from Linux: `cargo check --target x86_64-pc-windows-msvc -p capture`.

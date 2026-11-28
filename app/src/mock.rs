@@ -183,6 +183,8 @@ impl State {
                 self.start_share(app);
             }
             UiCommand::CancelShareWindow => {}
+            #[cfg(windows)]
+            UiCommand::PickSource(_) | UiCommand::CancelSourcePick => {}
             UiCommand::StopShare => {
                 self.set_me_live(false);
                 self.ui.send(Ev::ShareStopped);

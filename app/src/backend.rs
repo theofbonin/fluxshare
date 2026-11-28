@@ -53,6 +53,12 @@ pub enum UiCommand {
     ShareWindowAudio(AudioChoice),
     /// Audio question dismissed: abort the window share.
     CancelShareWindow,
+    /// Windows: a source from [`BackendEvent::Sources`] was chosen (its id).
+    #[cfg(windows)]
+    PickSource(String),
+    /// Windows: the source picker was dismissed.
+    #[cfg(windows)]
+    CancelSourcePick,
     StopShare,
     Watch(String),
     StopWatch,
@@ -104,6 +110,14 @@ pub struct AudioAppInfo {
     pub name: String,
 }
 
+/// A screen or window offered by our own picker (Windows; Linux uses the portal's).
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct SourceInfo {
+    pub id: String,
+    pub title: String,
+}
+
 #[derive(Debug)]
 pub enum BackendEvent {
     /// Browser login started: show `code`, open `url` (if non-empty).
@@ -118,6 +132,9 @@ pub enum BackendEvent {
     Joined { channel_id: String, channel_name: String },
     Left,
     AudioApps(Vec<AudioAppInfo>),
+    /// Windows: show our source picker.
+    #[cfg(windows)]
+    Sources { title: String, sources: Vec<SourceInfo> },
     ShareStarted { status: String },
     ShareStopped,
     WatchStarted { user_id: String, name: String },

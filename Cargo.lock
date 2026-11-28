@@ -591,6 +591,8 @@ dependencies = [
  "pipewire",
  "tokio",
  "tracing",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -3221,6 +3223,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "windows",
 ]
 
 [[package]]

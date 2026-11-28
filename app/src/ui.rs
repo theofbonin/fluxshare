@@ -72,6 +72,16 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         s.set_picking_audio(false);
         Some(UiCommand::CancelShareWindow)
     });
+    #[cfg(windows)]
+    on!(on_pick_source, (id), |app, s| {
+        s.set_picking_source(false);
+        Some(UiCommand::PickSource(id.to_string()))
+    });
+    #[cfg(windows)]
+    on!(on_cancel_source_pick, (), |app, s| {
+        s.set_picking_source(false);
+        Some(UiCommand::CancelSourcePick)
+    });
     on!(on_stop_share, (), |app, s| Some(UiCommand::StopShare));
     on!(on_watch, (id), |app, s| {
         (s.get_watching() != id).then(|| UiCommand::Watch(id.to_string()))
@@ -132,6 +142,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_logged_in(false);
             s.set_settings_open(false);
             s.set_picking_audio(false);
+            s.set_picking_source(false);
             s.set_sharing(false);
             s.set_current_channel(SharedString::new());
             s.set_selected_guild(SharedString::new());
@@ -162,6 +173,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_current_channel(SharedString::new());
             s.set_sharing(false);
             s.set_picking_audio(false);
+            s.set_picking_source(false);
         }
         BackendEvent::AudioApps(apps) => {
             let items: Vec<AudioAppItem> =
@@ -169,6 +181,15 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_audio_apps(ModelRc::new(VecModel::from(items)));
             s.set_settings_open(false);
             s.set_picking_audio(true);
+        }
+        #[cfg(windows)]
+        BackendEvent::Sources { title, sources } => {
+            let items: Vec<SourceItem> =
+                sources.into_iter().map(|x| SourceItem { id: x.id.into(), title: x.title.into() }).collect();
+            s.set_sources(ModelRc::new(VecModel::from(items)));
+            s.set_source_title(title.into());
+            s.set_settings_open(false);
+            s.set_picking_source(true);
         }
         BackendEvent::ShareStarted { status } => {
             s.set_share_status(status.into());

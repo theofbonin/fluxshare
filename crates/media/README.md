@@ -53,8 +53,8 @@ Same shape, with these refinements:
   `fps` are dropped before conversion.
 - `VideoFrame.format: PixelFormat::{Bgrx, Bgra}`.
 - Remote audio is **not** played via `PlatformAudio`: that opens the microphone and has no
-  per-stream volume. Each watched stream gets its own PipeWire playback stream (Linux only;
-  elsewhere audio is decoded but silent for now).
+  per-stream volume. Each watched stream gets its own PipeWire playback stream (Linux) or
+  WASAPI shared-mode stream on the default device, reopened when it changes (Windows).
 - Codec negotiation (`fluxer.rtc.codec-negotiation.v1`): op 1 on connect, on participant
   active and on reconnect, plus one reply per identity. Decode only VP8/H.264; encode only VP8.
   Remote advertisements are otherwise ignored (we always publish VP8).

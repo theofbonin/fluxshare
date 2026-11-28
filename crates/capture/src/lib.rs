@@ -1,5 +1,5 @@
-//! Screen/window capture (xdg-desktop-portal + PipeWire) and per-app audio capture.
-//! Linux only for now; Windows builds get stubs that return errors.
+//! Screen/window capture and per-app audio capture.
+//! Linux: xdg-desktop-portal + PipeWire. Windows: Windows.Graphics.Capture + WASAPI process loopback.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -13,8 +13,8 @@ pub use linux::{
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    AudioCapture, Capture, capture_all_audio_except, capture_app_audio, list_audio_apps, pick,
-    playing_audio_apps,
+    AudioCapture, Capture, Source, capture_all_audio_except, capture_app_audio, list_audio_apps,
+    list_sources, pick, playing_audio_apps, set_streaming_priority,
 };
 
 /// What the portal picker offers.

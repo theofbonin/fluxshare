@@ -36,13 +36,62 @@ target/release/fluxshare --mock-demo   # fake data, logged in and watching a tes
 FLUXSHARE_DEBUG=1 target/release/fluxshare   # debug logs on stderr
 ```
 
-Login token and portal restore tokens live in `~/.config/fluxshare/`.
+Login token and portal restore tokens live in `~/.config/fluxshare/` (Windows: `%APPDATA%\fluxshare\`).
+
+## Windows
+
+Windows 10 2004 (build 19041) or newer; Windows 11 recommended (no yellow capture border).
+
+### Prerequisites
+
+1. **Rust** with the MSVC toolchain: install from <https://rustup.rs> (default host
+   `x86_64-pc-windows-msvc`).
+2. **Visual Studio 2022 Build Tools** (or Visual Studio), workload *Desktop development with C++*
+   (MSVC v143 + a Windows 11 SDK). `webrtc-sys` compiles its C++ glue with MSVC's `cl.exe`.
+   No LLVM/clang is needed on Windows (the clang ≥ 21 requirement is Linux-only).
+3. **Git**, and ~3 GB free disk (the first build downloads LiveKit's prebuilt libwebrtc for Windows).
+
+`.cargo/config.toml` already handles Windows: `CXX` (the Linux clang path) is overridden by
+`CXX_x86_64_pc_windows_msvc = "cl.exe"`, and `+crt-static` is set for the MSVC target because
+LiveKit's libwebrtc uses the static CRT (without it, linking fails with a `RuntimeLibrary` mismatch).
+If `cl.exe` is not found, build from the *x64 Native Tools Command Prompt for VS 2022*.
+
+### Build and run
+
+```powershell
+git clone <this repo> fluxshare
+cd fluxshare
+cargo build --release -p fluxshare        # target\release\fluxshare.exe
+target\release\fluxshare.exe
+$env:FLUXSHARE_DEBUG=1; cargo run -p fluxshare   # debug build: console window with logs
+```
+
+Release builds have no console window. Login token and settings live in `%APPDATA%\fluxshare\`.
+
+### What is different on Windows
+
+- **Picker**: Windows has no system picker, so FluxShare shows its own list of screens/windows
+  (a single screen is shared directly). Capture uses Windows.Graphics.Capture, with the cursor,
+  no yellow border (Windows 11), frames downscaled on the GPU to the stream size before readback.
+- **Window audio is automatic**: a window share captures the audio of that window's process tree
+  (browsers: the whole browser). "Choose window audio manually" in settings shows the app list.
+  "All apps" captures everything except FluxShare itself.
+- **Watched streams' audio** plays on the default output device (follows device changes).
+- **While sharing**, FluxShare raises its process priority (above normal) and GPU scheduling
+  priority (high) and keeps the display awake, like the official app. `FLUXSHARE_NO_PRIORITY=1`
+  disables this.
+
+### Cross-checking from Linux (developers)
+
+`cargo check --target x86_64-pc-windows-msvc -p capture` works with just
+`rustup target add x86_64-pc-windows-msvc`. For `media`/the app (C/C++ build scripts), use
+[cargo-xwin](https://github.com/rust-cross/cargo-xwin): `cargo xwin build --target x86_64-pc-windows-msvc -p fluxshare`.
 
 ## Known limitations
 
-- Linux only (GNOME/Wayland tested); Windows capture is stubbed.
+- Linux tested on GNOME/Wayland. Windows support is new and not yet tested on real hardware.
 - Publishes VP8 only (software encode); watches VP8/H.264 streams.
 - Channels pinned to P2P calls are not supported (shown as "P2P, unsupported").
-- Window shares: the portal does not say which app owns the window, so you pick the audio app manually.
+- Window shares on Linux: the portal does not say which app owns the window, so the audio app is guessed (or picked manually).
 - Quality presets above 720p30 are not checked against your Fluxer plan (official clients cap free accounts at 720p30).
 - Watching one stream at a time; no microphone/voice chat (you join muted).

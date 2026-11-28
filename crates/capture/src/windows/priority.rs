@@ -1,0 +1,144 @@
+//! Streaming priority, as in the official desktop app's `StreamingPriority.ts` (+ its
+//! `win-game-capture/gpu_priority.rs`, AGPL): while sharing, raise the process to ABOVE_NORMAL,
+//! raise its GPU scheduling priority to HIGH and keep the display awake. Everything is restored
+//! when sharing stops. Plus MMCSS ("Audio") for our audio threads, like Fluxer's `rt-thread`.
+
+use std::sync::Mutex;
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Power::{
+    PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest,
+};
+use windows::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+    GetCurrentProcess, GetPriorityClass, HIGH_PRIORITY_CLASS, POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+    PROCESS_CREATION_FLAGS, REALTIME_PRIORITY_CLASS, REASON_CONTEXT, REASON_CONTEXT_0,
+    SetPriorityClass,
+};
+use windows::core::{PWSTR, s, w};
+
+use super::OwnedHandle;
+
+const D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH: u32 = 4;
+type SetGpuPriorityFn = unsafe extern "system" fn(HANDLE, u32) -> i32;
+type GetGpuPriorityFn = unsafe extern "system" fn(HANDLE, *mut u32) -> i32;
+
+#[derive(Default)]
+struct Saved {
+    process_class: Option<u32>,
+    gpu_class: Option<u32>,
+    power: Option<OwnedHandle>,
+}
+
+static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+
+/// Turns the streaming priority boost on (share started) or off (share stopped). Best effort:
+/// failures are only logged. Set `FLUXSHARE_NO_PRIORITY=1` to disable.
+pub fn set_streaming_priority(on: bool) {
+    if std::env::var_os("FLUXSHARE_NO_PRIORITY").is_some() {
+        return;
+    }
+    let mut saved = SAVED.lock().unwrap();
+    match (on, saved.take()) {
+        (true, None) => *saved = Some(elevate()),
+        (true, Some(s)) => *saved = Some(s),
+        (false, Some(s)) => restore(s),
+        (false, None) => {}
+    }
+}
+
+fn gpu_fns() -> Option<(SetGpuPriorityFn, GetGpuPriorityFn)> {
+    unsafe {
+        let gdi32 = LoadLibraryW(w!("gdi32.dll")).ok()?;
+        let set = GetProcAddress(gdi32, s!("D3DKMTSetProcessSchedulingPriorityClass"))?;
+        let get = GetProcAddress(gdi32, s!("D3DKMTGetProcessSchedulingPriorityClass"))?;
+        type Proc = unsafe extern "system" fn() -> isize;
+        Some((std::mem::transmute::<Proc, SetGpuPriorityFn>(set), std::mem::transmute::<Proc, GetGpuPriorityFn>(get)))
+    }
+}
+
+fn elevate() -> Saved {
+    let mut saved = Saved::default();
+    let me = unsafe { GetCurrentProcess() };
+
+    // Process priority: only raise (never lower a HIGH/REALTIME set by the user).
+    let current = unsafe { GetPriorityClass(me) };
+    let already_high = [ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS]
+        .iter()
+        .any(|c| c.0 == current);
+    if current != 0 && !already_high {
+        match unsafe { SetPriorityClass(me, ABOVE_NORMAL_PRIORITY_CLASS) } {
+            Ok(()) => saved.process_class = Some(current),
+            Err(e) => tracing::debug!("SetPriorityClass: {e}"),
+        }
+    }
+
+    // GPU scheduling priority (what the official app does through win-game-capture).
+    if let Some((set, get)) = gpu_fns() {
+        let mut current = 2; // NORMAL
+        let got = unsafe { get(me, &mut current) } == 0;
+        let status = unsafe { set(me, D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH) };
+        if status == 0 {
+            saved.gpu_class = Some(if got { current } else { 2 });
+        } else {
+            tracing::debug!("D3DKMTSetProcessSchedulingPriorityClass: NTSTATUS 0x{:08X}", status as u32);
+        }
+    }
+
+    // Keep the display on while sharing (Electron's powerSaveBlocker 'prevent-display-sleep').
+    let mut reason: Vec<u16> = "FluxShare is sharing your screen\0".encode_utf16().collect();
+    let ctx = REASON_CONTEXT {
+        Version: 0, // POWER_REQUEST_CONTEXT_VERSION
+        Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+        Reason: REASON_CONTEXT_0 { SimpleReasonString: PWSTR(reason.as_mut_ptr()) },
+    };
+    match unsafe { PowerCreateRequest(&ctx) } {
+        Ok(h) => {
+            let h = OwnedHandle(h);
+            if unsafe { PowerSetRequest(h.0, PowerRequestDisplayRequired) }.is_ok() {
+                saved.power = Some(h);
+            }
+        }
+        Err(e) => tracing::debug!("PowerCreateRequest: {e}"),
+    }
+    tracing::debug!(
+        "streaming priority on (process: {}, gpu: {}, display: {})",
+        saved.process_class.is_some(),
+        saved.gpu_class.is_some(),
+        saved.power.is_some()
+    );
+    saved
+}
+
+fn restore(saved: Saved) {
+    let me = unsafe { GetCurrentProcess() };
+    if let Some(class) = saved.process_class {
+        let _ = unsafe { SetPriorityClass(me, PROCESS_CREATION_FLAGS(class)) };
+    }
+    if let (Some(class), Some((set, _))) = (saved.gpu_class, gpu_fns()) {
+        unsafe { set(me, class) };
+    }
+    if let Some(h) = saved.power {
+        let _ = unsafe { PowerClearRequest(h.0, PowerRequestDisplayRequired) };
+    }
+    tracing::debug!("streaming priority off");
+}
+
+/// MMCSS registration of the current thread; reverted on drop.
+pub(crate) struct Mmcss(HANDLE);
+
+impl Drop for Mmcss {
+    fn drop(&mut self) {
+        let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
+/// Registers the current thread with MMCSS task "Audio" (best effort).
+pub(crate) fn mmcss_audio() -> Option<Mmcss> {
+    let mut index = 0u32;
+    match unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) } {
+        Ok(h) if !h.is_invalid() => Some(Mmcss(h)),
+        _ => None,
+    }
+}

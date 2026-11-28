@@ -2,6 +2,7 @@ export struct GuildItem { id: string, name: string, initials: string }
 export struct MemberItem { id: string, name: string, live: bool, me: bool }
 export struct ChannelItem { id: string, name: string, members: [MemberItem] }
 export struct AudioAppItem { pid: int, name: string }
+export struct SourceItem { id: string, title: string }
 export enum LoginStage { start, browser, mfa }
 
 // Single shared state + callbacks; Rust drives it from src/ui.rs.
@@ -28,6 +29,10 @@ export global UiState {
     in-out property <string> share-status;
     in-out property <bool> picking-audio;
     in-out property <[AudioAppItem]> audio-apps;
+    // Windows only: our own screen/window picker (Linux uses the portal's).
+    in-out property <bool> picking-source;
+    in-out property <string> source-title;
+    in-out property <[SourceItem]> sources;
 
     // watching
     in-out property <string> watching;            // user id, "" = none
@@ -52,6 +57,8 @@ export global UiState {
     callback share-window();
     callback pick-audio(int);                      // pid, -1 = no audio, -2 = all apps
     callback cancel-audio-pick();
+    callback pick-source(string);                  // SourceItem.id
+    callback cancel-source-pick();
     callback stop-share();
     callback watch(string);
     callback close-watch();

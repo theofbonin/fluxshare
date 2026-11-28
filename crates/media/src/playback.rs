@@ -1,5 +1,6 @@
 //! Remote screen-share audio output with per-stream volume.
-//! Linux: one PipeWire playback stream per watched stream. Elsewhere: not yet (silent).
+//! Linux: one PipeWire playback stream per watched stream. Windows: one WASAPI shared-mode
+//! stream per watched stream. Elsewhere: not yet (silent).
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
@@ -9,13 +10,16 @@ use anyhow::Result;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Player;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub(crate) use win::Player;
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) struct Player;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl Player {
     pub(crate) fn new(_volume: Arc<AtomicU32>) -> Result<Self> {
-        anyhow::bail!("audio playback is only implemented on Linux")
+        anyhow::bail!("audio playback is only implemented on Linux and Windows")
     }
     pub(crate) fn push(&self, _pcm: &[i16]) {}
 }
@@ -182,5 +186,186 @@ mod linux {
         let _ = ready.send(Ok(()));
         mainloop.run();
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, mpsc};
+    use std::thread::JoinHandle;
+
+    use anyhow::{Context, anyhow};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
+    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Threading::{
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent, WaitForMultipleObjects,
+    };
+    use windows::core::w;
+
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    const CHANNELS: usize = 2;
+    /// Drop the oldest audio beyond 200 ms of backlog.
+    const MAX_QUEUED: usize = RATE as usize / 5 * CHANNELS;
+    /// After an underrun, wait for 40 ms before playing again (avoids crackling).
+    const PRIME: usize = RATE as usize / 25 * CHANNELS;
+    /// WASAPI buffer: 40 ms (in 100 ns units).
+    const BUFFER_HNS: i64 = 400_000;
+
+    struct Ring {
+        queue: VecDeque<i16>,
+        priming: bool,
+    }
+
+    struct Event(HANDLE);
+    // SAFETY: event handles may be signalled from any thread.
+    unsafe impl Send for Event {}
+    unsafe impl Sync for Event {}
+    impl Drop for Event {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub(crate) struct Player {
+        ring: Arc<Mutex<Ring>>,
+        quit: Arc<Event>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Player {
+        pub(crate) fn new(volume: Arc<AtomicU32>) -> Result<Self> {
+            let ring = Arc::new(Mutex::new(Ring { queue: VecDeque::with_capacity(MAX_QUEUED), priming: true }));
+            let quit = Arc::new(Event(unsafe { CreateEventW(None, true, false, None) }?));
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (r, q) = (ring.clone(), quit.clone());
+            let thread = std::thread::Builder::new().name("fluxshare-playback".into()).spawn(move || {
+                let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok().then_some(Com);
+                let mut index = 0u32;
+                let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) }.ok();
+                let mut ready = Some(ready_tx);
+                // Reopen the default device when it changes or disappears.
+                loop {
+                    let res = run(&r, &volume, &q, &mut ready);
+                    match (res, ready.take()) {
+                        (Err(e), Some(tx)) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                        (Err(e), None) => tracing::debug!("audio output lost ({e:#}), reopening"),
+                        (Ok(()), _) => break, // quit
+                    }
+                    if unsafe { WaitForMultipleObjects(&[q.0], false, 500) } == WAIT_OBJECT_0 {
+                        break;
+                    }
+                }
+                if let Some(h) = mmcss {
+                    let _ = unsafe { AvRevertMmThreadCharacteristics(h) };
+                }
+            })?;
+            match ready_rx.recv() {
+                Ok(Ok(())) => Ok(Self { ring, quit, thread: Some(thread) }),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(anyhow!("playback thread died")),
+            }
+        }
+
+        pub(crate) fn push(&self, pcm: &[i16]) {
+            let mut ring = self.ring.lock().unwrap();
+            ring.queue.extend(pcm);
+            let excess = ring.queue.len().saturating_sub(MAX_QUEUED);
+            ring.queue.drain(..excess);
+        }
+    }
+
+    impl Drop for Player {
+        fn drop(&mut self) {
+            let _ = unsafe { SetEvent(self.quit.0) };
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    struct Com;
+    impl Drop for Com {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    /// Plays until `quit` (Ok) or a device error (Err). Sends `ready` once the stream runs.
+    fn run(
+        ring: &Mutex<Ring>,
+        volume: &AtomicU32,
+        quit: &Event,
+        ready: &mut Option<mpsc::Sender<Result<()>>>,
+    ) -> Result<()> {
+        let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }?;
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.context("no audio output")?;
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }?;
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: CHANNELS as u16,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * CHANNELS as u32 * 2,
+            nBlockAlign: CHANNELS as u16 * 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, &format, None) }
+            .context("IAudioClient::Initialize")?;
+        let event = Event(unsafe { CreateEventW(None, false, false, None) }?);
+        unsafe { client.SetEventHandle(event.0) }?;
+        let render: IAudioRenderClient = unsafe { client.GetService() }?;
+        let size = unsafe { client.GetBufferSize() }? as usize;
+        unsafe { client.Start() }?;
+        if let Some(tx) = ready.take() {
+            let _ = tx.send(Ok(()));
+        }
+        let result = (|| -> Result<()> {
+            loop {
+                let wait = unsafe { WaitForMultipleObjects(&[event.0, quit.0], false, 2000) };
+                if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                    return Ok(());
+                }
+                let padding = unsafe { client.GetCurrentPadding() }? as usize;
+                let n = size.saturating_sub(padding);
+                if n == 0 {
+                    continue;
+                }
+                let buf = unsafe { render.GetBuffer(n as u32) }?;
+                // SAFETY: GetBuffer returned room for `n` frames of 2 x i16.
+                let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut i16, n * CHANNELS) };
+                let gain = f32::from_bits(volume.load(Ordering::Relaxed));
+                let mut ring = ring.lock().unwrap();
+                if ring.priming && ring.queue.len() >= PRIME {
+                    ring.priming = false;
+                }
+                for s in out.iter_mut() {
+                    let v = if ring.priming { None } else { ring.queue.pop_front() };
+                    *s = match v {
+                        Some(v) => (v as f32 * gain).clamp(-32768.0, 32767.0) as i16,
+                        None => {
+                            ring.priming = true;
+                            0
+                        }
+                    };
+                }
+                drop(ring);
+                unsafe { render.ReleaseBuffer(n as u32, 0) }?;
+            }
+        })();
+        let _ = unsafe { client.Stop() };
+        result
     }
 }

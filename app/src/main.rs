@@ -1,3 +1,6 @@
+// Windows release builds: no console window (debug builds keep it for FLUXSHARE_DEBUG logs).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod backend;
 mod mock;
 mod real;

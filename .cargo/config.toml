@@ -2,4 +2,12 @@
 jobs = 6
 
 [env]
+# Linux: webrtc-sys needs clang >= 21 (Chromium's clang in tools/clang, see README).
 CXX = { value = "tools/clang/bin/clang++", relative = true }
+# Windows: webrtc-sys builds with MSVC; the target-specific variable wins over CXX above.
+# (cargo-xwin sets its own value, which takes precedence over this file.)
+CXX_x86_64_pc_windows_msvc = "cl.exe"
+
+# LiveKit's prebuilt libwebrtc for Windows uses the static CRT (/MT); everything must match.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
