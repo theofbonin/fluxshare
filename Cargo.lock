@@ -588,9 +588,11 @@ dependencies = [
  "anyhow",
  "ashpd",
  "futures-util",
+ "libloading",
  "pipewire",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "windows",
  "windows-core",
 ]

@@ -10,7 +10,8 @@ and per-app audio capture. Windows: see "Windows" at the end.
   mode `ExplicitlyRevoked`. A user cancel is an error. The restore token is single use: save the
   new one from `restore_token()` after every `pick`.
 - `Capture::start(max_fps, on_frame)`: can be called once. `on_frame` runs on the PipeWire
-  thread. Only SHM buffers (MemFd/MemPtr) in BGRx or BGRA are negotiated, never DMA-BUF. Frames
+  thread. BGRx or BGRA. Buffers are DMA-BUF when possible, else SHM (MemFd/MemPtr); see
+  "DMA-BUF" below. Frames
   arrive only when the screen changes (variable rate, at most `max_fps`, enforced by the
   compositor via `VideoMaxFramerate`), and only the newest queued frame is delivered. Rows are
   `stride` bytes apart.
@@ -22,6 +23,10 @@ and per-app audio capture. Windows: see "Windows" at the end.
   pending position). Why: with embedded cursor every mouse move made mutter render and read
   back a full frame on its main thread, which made the desktop stutter.
 - `cursor_only_frames()`: how many delivered frames only changed the cursor.
+- `buffer_type()`: "DmaBuf", "MemFd", "MemPtr" or "none" (no frame yet).
+- `Capture::from_node(node_id)` (hidden, tests): capture an existing PipeWire node on the
+  default remote without the portal, e.g. one made with mutter's
+  `org.gnome.Mutter.ScreenCast` D-Bus API (no picker).
 - `size()`: the portal's size hint until the format is negotiated, then the live size. It
   updates when a shared window is resized.
 - `ended().await` resolves when the cast ends on the system side (portal session `Closed`, e.g.
@@ -42,6 +47,30 @@ and per-app audio capture. Windows: see "Windows" at the end.
   `Stream/Output/Audio` node (current and future) except those whose PID is in `exclude_pids`
   (pass our own PID to avoid echoing call audio). Streams with an unknown PID are included.
 
+## DMA-BUF
+
+Why: with SHM buffers mutter reads every frame back from the GPU on its **main thread** (on
+NVIDIA that made gnome-shell use 36 %+ CPU and the mouse stutter). With DMA-BUF mutter only
+blits on the GPU; we do the readback on our capture thread (`linux/egl.rs`):
+
+- On `start`, libEGL/libgbm are loaded (dlopen), an EGL display is opened on the first DRM render
+  node (GBM platform) with a surfaceless desktop-GL context, and the importable modifiers of
+  XRGB8888/ARGB8888 are queried. Formats are offered as DMA-BUF (modifier list, `DONT_FIXATE`)
+  first, SHM second. When mutter leaves the modifier open, we pick one and renegotiate (same
+  flow as OBS/libwebrtc).
+- Per frame: `eglCreateImage` (DMA-BUF planes + modifier) → texture → FBO → `glReadPixels`
+  (BGRA) straight into the frame buffer (the private copy when the cursor is metadata, else
+  one reused buffer). Cursor metadata and `max_fps` work as with SHM.
+- Fallback to SHM, automatically: no EGL/GBM, missing extensions, no common modifier, or an
+  import failure (that modifier is dropped and the stream renegotiated; none left = SHM). The
+  GL context is freed when SHM is negotiated. `FLUXSHARE_NO_DMABUF=1` forces SHM.
+- Memory: glvnd loads every EGL vendor and Debian's libEGL_mesa pulls in libgallium + libLLVM
+  (~48 MB) even on NVIDIA, so for an `nvidia` render node we set
+  `__EGL_VENDOR_LIBRARY_FILENAMES` to NVIDIA's vendor file while libEGL initialises (removed
+  right after; a user-set value is respected). Measured (RTX 4070, driver 595, debug build):
+  NVIDIA EGL/GL adds ~+37 MB RSS, but DMA-BUF needs no mapped SHM buffers (3 frames, 25–44 MB),
+  so a running share is about the same size as with SHM (1440p: 90 vs 79 MB).
+
 ## Per-app audio design (from Fluxer's `linux-audio-capture`, AGPL)
 
 A private hidden `support.null-audio-sink` (`fluxshare-app-audio-<pid>-<n>`, `Audio/Sink/Internal`)
@@ -61,9 +90,11 @@ and there is no buffering or IPC layer.
   Per-app: 440 Hz via `paplay` opened after capture starts; checks both are listed and only
   440 Hz is captured. All-except: both must be in `playing_audio_apps`; excluding the 1000 Hz
   PID captures only 440 Hz, excluding nothing captures both.
-- `cargo run -p capture --example capture_test -- <screen|window> [out_dir]`: needs a click
-  in the picker. It captures 5 s, prints frames/fps/format, writes `frame.ppm`, and saves the
-  restore token. A second run should skip the picker.
+- `cargo run -p capture --example capture_test -- <screen|window|node:ID> [out_dir] [secs]`:
+  needs a click in the picker. It captures 5 s (or `secs`), prints frames/fps/format, the
+  buffer type (DmaBuf vs MemFd), cursor-only frames, its own CPU and RSS, writes `frame.ppm`,
+  and saves the restore token. A second run should skip the picker. `RUST_LOG=1` shows debug
+  logs (negotiated format/modifier, fallbacks); `FLUXSHARE_NO_DMABUF=1` compares with SHM.
 
 Build deps: `libpipewire-0.3-dev libspa-0.2-dev libclang-dev`.
 

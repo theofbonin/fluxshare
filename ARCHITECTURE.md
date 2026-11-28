@@ -87,7 +87,7 @@ pub enum SourceKind { Screen, Window }
 pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Capture>; // xdg portal ScreenCast via ashpd
 impl Capture {
     fn restore_token(&self) -> Option<String>;
-    fn start(&self, on_frame: impl FnMut(&Frame) + Send + 'static) -> Result<()>;  // pipewire thread, SHM BGRx
+    fn start(&self, on_frame: impl FnMut(&Frame) + Send + 'static) -> Result<()>;  // pipewire thread, BGRx (DMA-BUF, SHM fallback)
     fn stop(self);
     fn size(&self) -> (u32, u32);
 }

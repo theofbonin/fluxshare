@@ -1,4 +1,5 @@
 mod audio;
+mod egl;
 mod video;
 
 pub use audio::{

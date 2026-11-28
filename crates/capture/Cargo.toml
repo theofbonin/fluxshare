@@ -13,6 +13,7 @@ ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "sc
 pipewire = "0.10.1"
 tokio.workspace = true
 futures-util.workspace = true
+libloading = "0.8"
 
 
 [target.'cfg(windows)'.dependencies]
@@ -50,3 +51,4 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 tokio.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }

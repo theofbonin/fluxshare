@@ -1,5 +1,10 @@
 //! Screen/window capture: xdg-desktop-portal ScreenCast (ashpd) + a PipeWire video stream
-//! on its own thread, SHM (MemFd/MemPtr) buffers, BGRx/BGRA.
+//! on its own thread, BGRx/BGRA.
+//!
+//! Buffers are DMA-BUF when the GPU can import them (see `egl.rs`): the compositor then only
+//! blits on the GPU and we read the frame back on our thread. Otherwise (no EGL, no common
+//! modifier, import failure) SHM (MemFd/MemPtr), where the compositor reads back on its main
+//! thread. `FLUXSHARE_NO_DMABUF=1` forces SHM.
 //!
 //! The cursor is requested as metadata when the portal supports it, so mouse movement doesn't
 //! make the compositor render and read back a whole new frame: we keep a private copy of the
@@ -8,7 +13,7 @@
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,6 +32,7 @@ use spa::pod::{
 };
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 
+use super::egl::{self, Egl, Plane};
 use crate::{Frame, SourceKind};
 
 /// A screen or window chosen in the portal picker. Dropping it (or `stop`) ends the cast.
@@ -34,8 +40,10 @@ pub struct Capture {
     session: Option<Session<Screencast>>,
     restore_token: Option<String>,
     node_id: u32,
-    fd: Mutex<Option<OwnedFd>>,
+    /// `Some` until started; the inner `None` means the default PipeWire remote (`from_node`).
+    fd: Mutex<Option<Option<OwnedFd>>>,
     size: Arc<AtomicU64>,
+    buffer_type: Arc<AtomicU8>,
     worker: Mutex<Option<Worker>>,
     ended: Arc<tokio::sync::watch::Sender<bool>>,
     cursor_only: Arc<AtomicU64>,
@@ -93,8 +101,9 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
         session: Some(session),
         restore_token,
         node_id,
-        fd: Mutex::new(Some(fd)),
+        fd: Mutex::new(Some(Some(fd))),
         size: Arc::new(AtomicU64::new(pack(w.max(0) as u32, h.max(0) as u32))),
+        buffer_type: Arc::default(),
         worker: Mutex::new(None),
         ended: Arc::new(tokio::sync::watch::channel(false).0),
         cursor_only: Arc::default(),
@@ -102,6 +111,33 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
 }
 
 impl Capture {
+    /// Capture an existing PipeWire node on the default remote, without the portal
+    /// (for tests, e.g. a node from mutter's `org.gnome.Mutter.ScreenCast` D-Bus API).
+    #[doc(hidden)]
+    pub fn from_node(node_id: u32) -> Capture {
+        Capture {
+            session: None,
+            restore_token: None,
+            node_id,
+            fd: Mutex::new(Some(None)),
+            size: Arc::default(),
+            buffer_type: Arc::default(),
+            worker: Mutex::new(None),
+            ended: Arc::new(tokio::sync::watch::channel(false).0),
+            cursor_only: Arc::default(),
+        }
+    }
+
+    /// Kind of buffers the last frame came in: "DmaBuf", "MemFd", "MemPtr" or "none" (no frame yet).
+    pub fn buffer_type(&self) -> &'static str {
+        match self.buffer_type.load(Ordering::Relaxed) {
+            BUF_MEMFD => "MemFd",
+            BUF_MEMPTR => "MemPtr",
+            BUF_DMABUF => "DmaBuf",
+            _ => "none",
+        }
+    }
+
     /// Token to pass to the next `pick` to skip the picker (single use; save it every time).
     pub fn restore_token(&self) -> Option<String> {
         self.restore_token.clone()
@@ -124,11 +160,14 @@ impl Capture {
         let size = self.size.clone();
         let ended = self.ended.clone();
         let cursor_only = self.cursor_only.clone();
+        let buffer_type = self.buffer_type.clone();
         let on_frame: Box<dyn FnMut(&Frame) + Send> = Box::new(on_frame);
         let thread = std::thread::Builder::new()
             .name("pw-video".into())
             .spawn(move || {
-                let state = State::new(on_frame, max_fps.max(1), size, ended, cursor_only);
+                let mut state = State::new(on_frame, max_fps.max(1), size, ended, cursor_only);
+                state.buffer_type = buffer_type;
+                state.init_dmabuf();
                 if let Err(e) = run(fd, node_id, state, quit_rx, &ready_tx) {
                     let _ = ready_tx.send(Err(e));
                 }
@@ -213,6 +252,10 @@ impl Drop for Capture {
     }
 }
 
+const BUF_MEMFD: u8 = 1;
+const BUF_MEMPTR: u8 = 2;
+const BUF_DMABUF: u8 = 3;
+
 fn pack(w: u32, h: u32) -> u64 {
     (u64::from(w) << 32) | u64::from(h)
 }
@@ -237,6 +280,15 @@ struct State {
     pending: bool,
     last_emit: Option<Instant>,
     cursor_only: Arc<AtomicU64>,
+    buffer_type: Arc<AtomicU8>,
+    /// DMA-BUF importer; `None` = SHM only.
+    egl: Option<Egl>,
+    /// Importable modifiers per format (empty list = format offered as SHM only).
+    modifiers: Vec<(VideoFormat, Vec<u64>)>,
+    /// Negotiated DMA-BUF modifier, `None` for SHM.
+    modifier: Option<u64>,
+    /// Readback target for DMA-BUF frames when the cursor is embedded (reused).
+    readback: Vec<u8>,
 }
 
 impl State {
@@ -263,7 +315,56 @@ impl State {
             pending: false,
             last_emit: None,
             cursor_only,
+            buffer_type: Arc::default(),
+            egl: None,
+            modifiers: vec![(VideoFormat::BGRx, Vec::new()), (VideoFormat::BGRA, Vec::new())],
+            modifier: None,
+            readback: Vec::new(),
         }
+    }
+
+    /// Set up DMA-BUF import (on the capture thread: the GL context is current there).
+    fn init_dmabuf(&mut self) {
+        if std::env::var_os("FLUXSHARE_NO_DMABUF").is_some_and(|v| v != "0") {
+            tracing::info!("DMA-BUF disabled by FLUXSHARE_NO_DMABUF");
+            return;
+        }
+        match Egl::new() {
+            Ok(e) => {
+                for (fmt, mods) in &mut self.modifiers {
+                    *mods = e.modifiers(drm_fourcc(*fmt));
+                }
+                tracing::debug!("DMA-BUF modifiers: {:x?}", self.modifiers);
+                self.egl = Some(e);
+            }
+            Err(e) => tracing::info!("DMA-BUF capture unavailable, using SHM: {e:#}"),
+        }
+    }
+
+    /// Stop offering DMA-BUF and free the GL context.
+    fn disable_dmabuf(&mut self) {
+        self.egl = None;
+        for (_, mods) in &mut self.modifiers {
+            mods.clear();
+        }
+    }
+
+    /// EnumFormat params: DMA-BUF variants first (if any), then SHM.
+    fn enum_formats(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.egl.is_some() {
+            for (fmt, mods) in &self.modifiers {
+                if !mods.is_empty()
+                    && let Ok(p) = serialize(enum_format(self.max_fps, &[*fmt], Some((mods, true))))
+                {
+                    out.push(p);
+                }
+            }
+        }
+        if let Ok(p) = serialize(enum_format(self.max_fps, &[VideoFormat::BGRx, VideoFormat::BGRA], None)) {
+            out.push(p);
+        }
+        out
     }
 
     fn due(&self) -> bool {
@@ -434,7 +535,7 @@ impl Cursor {
 }
 
 fn run(
-    fd: OwnedFd,
+    fd: Option<OwnedFd>,
     node_id: u32,
     state: State,
     quit_rx: pw::channel::Receiver<()>,
@@ -443,7 +544,10 @@ fn run(
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
-    let core = context.connect_fd_rc(fd, None)?;
+    let core = match fd {
+        Some(fd) => context.connect_fd_rc(fd, None)?,
+        None => context.connect_rc(None)?,
+    };
     let stream = pw::stream::StreamBox::new(
         &core,
         "fluxshare-capture",
@@ -455,9 +559,9 @@ fn run(
     )?;
     let state = Rc::new(RefCell::new(state));
     // Delivers a throttled cursor-only frame once `max_fps` allows it.
-    let (interval, max_fps) = {
+    let (interval, formats) = {
         let st = state.borrow();
-        (st.interval, st.max_fps)
+        (st.interval, st.enum_formats())
     };
     let timer = mainloop.loop_().add_timer({
         let state = state.clone();
@@ -476,8 +580,10 @@ fn run(
         .process(|stream, st| process(stream, &mut st.borrow_mut()))
         .register()?;
 
-    let format = serialize(enum_format(max_fps))?;
-    let mut params = [Pod::from_bytes(&format).ok_or_else(|| anyhow!("bad format pod"))?];
+    let mut params = formats
+        .iter()
+        .map(|f| Pod::from_bytes(f).ok_or_else(|| anyhow!("bad format pod")))
+        .collect::<Result<Vec<_>>>()?;
     stream.connect(
         spa::utils::Direction::Input,
         Some(node_id),
@@ -507,14 +613,46 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
     }
     let s = st.info.size();
     st.size.store(pack(s.width, s.height), Ordering::Relaxed);
+    let flags = st.info.flags();
+    st.modifier = None;
+    if flags.bits() & spa::sys::SPA_VIDEO_FLAG_MODIFIER != 0 && st.egl.is_some() {
+        if flags.bits() & spa::sys::SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED != 0 {
+            // The producer offers several modifiers: pick ours (in our preference order), then
+            // renegotiate with that one first.
+            let offered = offered_modifiers(param);
+            let fmt = st.info.format();
+            let Some(m) = st
+                .modifiers
+                .iter()
+                .find(|(f, _)| *f == fmt)
+                .and_then(|(_, mods)| mods.iter().copied().find(|m| offered.contains(m)))
+            else {
+                tracing::warn!("no common DMA-BUF modifier, falling back to SHM");
+                st.disable_dmabuf();
+                renegotiate(stream, st, None);
+                return;
+            };
+            tracing::debug!("fixating DMA-BUF modifier {m:#x}");
+            renegotiate(stream, st, Some((fmt, m)));
+            return;
+        }
+        st.modifier = Some(st.info.modifier());
+    } else if st.egl.is_some() {
+        // SHM was negotiated: the GL context is dead weight.
+        st.disable_dmabuf();
+    }
     tracing::debug!(
-        "video format {:?} {}x{}",
+        "video format {:?} {}x{} modifier {:x?}",
         st.info.format(),
         s.width,
-        s.height
+        s.height,
+        st.modifier
     );
-    // Ask for CPU-mappable buffers only (no DMA-BUF).
-    let data_types = (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr);
+    let data_types = if st.modifier.is_some() {
+        1 << spa::sys::SPA_DATA_DmaBuf
+    } else {
+        (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr)
+    };
     let buffers = Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
@@ -575,6 +713,53 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
     }
 }
 
+/// Offer the EnumFormats again, optionally led by one fixated DMA-BUF format.
+fn renegotiate(stream: &pw::stream::Stream, st: &State, fixed: Option<(VideoFormat, u64)>) {
+    let mut bytes = Vec::new();
+    if let Some((fmt, m)) = fixed
+        && let Ok(p) = serialize(enum_format(st.max_fps, &[fmt], Some((&[m], false))))
+    {
+        bytes.push(p);
+    }
+    bytes.extend(st.enum_formats());
+    let mut params: Vec<&Pod> = bytes.iter().filter_map(|b| Pod::from_bytes(b)).collect();
+    if let Err(e) = stream.update_params(&mut params) {
+        tracing::warn!("update_params failed: {e}");
+    }
+}
+
+/// The modifiers listed in a format's modifier property.
+fn offered_modifiers(param: &Pod) -> Vec<u64> {
+    let Some(prop) = param
+        .as_object()
+        .ok()
+        .and_then(|o| o.find_prop(Id(FormatProperties::VideoModifier.as_raw())))
+    else {
+        return Vec::new();
+    };
+    match spa::pod::deserialize::PodDeserializer::deserialize_any_from(prop.value().as_bytes()) {
+        Ok((_, Value::Long(m))) => vec![m as u64],
+        Ok((_, Value::Choice(ChoiceValue::Long(Choice(_, choice))))) => match choice {
+            ChoiceEnum::Enum { default, alternatives } => {
+                std::iter::once(default).chain(alternatives).map(|m| m as u64).collect()
+            }
+            ChoiceEnum::None(m) => vec![m as u64],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn drm_fourcc(fmt: VideoFormat) -> u32 {
+    if fmt == VideoFormat::BGRA { egl::DRM_ARGB8888 } else { egl::DRM_XRGB8888 }
+}
+
+/// Where the newest video frame of a `process` call is.
+enum Video<'a> {
+    Shm(&'a [u8], u32, u8),
+    Dma([Plane; 4], usize),
+}
+
 fn process(stream: &pw::stream::Stream, st: &mut State) {
     // Drain the queue. Video comes from the newest buffer that has any; cursor metadata is
     // applied from every buffer in order (cursor-only buffers carry no new video).
@@ -606,28 +791,69 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
     }
     let s = st.info.size();
     let bgra = st.info.format() == VideoFormat::BGRA;
-    if !has_meta {
-        // Cursor embedded by the compositor: hand out the mapped buffer itself.
-        if let Some((data, stride)) = video {
-            (st.on_frame)(&Frame {
-                width: s.width,
-                height: s.height,
-                stride,
-                data,
-                bgra,
-            });
+    // DMA-BUF: read back into our own memory, then treat it like a mapped SHM buffer.
+    let mut dma_target = None;
+    if let Some(Video::Dma(planes, n)) = &video {
+        let stride = s.width * 4;
+        let buf = if has_meta { &mut st.last } else { &mut st.readback };
+        buf.resize(stride as usize * s.height as usize, 0);
+        let (fourcc, modifier) = (drm_fourcc(st.info.format()), st.modifier.unwrap_or(egl::MOD_INVALID));
+        let res = match &mut st.egl {
+            Some(e) => e.read(&planes[..*n], s.width, s.height, fourcc, modifier, buf, stride),
+            None => Err(anyhow!("no EGL")),
+        };
+        match res {
+            Ok(()) => dma_target = Some(stride),
+            Err(e) => {
+                // Drop this modifier and renegotiate; with none left this ends up on SHM.
+                if has_meta {
+                    st.last_dims = None; // `last` holds no valid frame now
+                }
+                tracing::warn!("DMA-BUF import failed (modifier {modifier:#x}): {e:#}");
+                let fmt = st.info.format();
+                if let Some((_, mods)) = st.modifiers.iter_mut().find(|(f, _)| *f == fmt) {
+                    mods.retain(|&m| m != modifier);
+                }
+                if st.modifiers.iter().all(|(_, m)| m.is_empty()) {
+                    st.disable_dmabuf();
+                }
+                renegotiate(stream, st, None);
+            }
         }
-    } else if let Some((data, stride)) = video {
-        st.last.clear();
-        st.last.extend_from_slice(data);
-        st.saved = None;
-        st.last_dims = Some((s.width, s.height, stride, bgra));
-        st.emit(false);
-    } else if cursor_changed && st.last_dims.is_some() {
-        if st.due() {
-            st.emit(true);
-        } else {
-            st.pending = true;
+    }
+    match (video, dma_target) {
+        (Some(Video::Shm(data, stride, ty)), _) => {
+            st.buffer_type.store(ty, Ordering::Relaxed);
+            if has_meta {
+                st.last.clear();
+                st.last.extend_from_slice(data);
+                st.saved = None;
+                st.last_dims = Some((s.width, s.height, stride, bgra));
+                st.emit(false);
+            } else {
+                // Cursor embedded by the compositor: hand out the mapped buffer itself.
+                (st.on_frame)(&Frame { width: s.width, height: s.height, stride, data, bgra });
+            }
+        }
+        (Some(Video::Dma(..)), Some(stride)) => {
+            st.buffer_type.store(BUF_DMABUF, Ordering::Relaxed);
+            if has_meta {
+                st.saved = None;
+                st.last_dims = Some((s.width, s.height, stride, bgra));
+                st.emit(false);
+            } else {
+                let data = &st.readback;
+                (st.on_frame)(&Frame { width: s.width, height: s.height, stride, data, bgra });
+            }
+        }
+        _ => {
+            if has_meta && cursor_changed && st.last_dims.is_some() {
+                if st.due() {
+                    st.emit(true);
+                } else {
+                    st.pending = true;
+                }
+            }
         }
     }
     for &b in &st.bufs {
@@ -651,53 +877,65 @@ unsafe fn find_meta<'a>(sb: *const spa::sys::spa_buffer, ty: u32) -> Option<&'a 
     Some(unsafe { std::slice::from_raw_parts(m.data.cast::<u8>(), m.size as usize) })
 }
 
-/// The frame pixels of a buffer and its stride, if it carries a complete new video frame.
+/// The frame of a buffer, if it carries a complete new video frame: mapped pixels + stride +
+/// buffer type for SHM, the planes for DMA-BUF.
 ///
 /// # Safety
-/// `sb` must be a valid, mapped buffer that stays dequeued while the slice is used.
-unsafe fn video_data<'a>(
-    sb: *const spa::sys::spa_buffer,
-    info: &VideoInfoRaw,
-) -> Option<(&'a [u8], u32)> {
+/// `sb` must be a valid, mapped buffer that stays dequeued while the result is used.
+unsafe fn video_data<'a>(sb: *const spa::sys::spa_buffer, info: &VideoInfoRaw) -> Option<Video<'a>> {
     let sb = unsafe { &*sb };
     if sb.n_datas == 0 || sb.datas.is_null() {
         return None;
     }
     // SAFETY: `Data` is a transparent wrapper of `spa_data` (pipewire-rs casts the same way).
-    let data = unsafe { &mut *sb.datas.cast::<spa::buffer::Data>() };
-    let chunk = data.chunk();
-    let (offset, len, stride) = (
-        chunk.offset() as usize,
-        chunk.size() as usize,
-        chunk.stride(),
-    );
-    if len == 0 || stride <= 0 || chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) {
+    let datas = unsafe { std::slice::from_raw_parts_mut(sb.datas.cast::<spa::buffer::Data>(), sb.n_datas as usize) };
+    let s = info.size();
+    let (w, h) = (s.width, s.height);
+    let chunk = datas[0].chunk();
+    let (offset, len, stride) = (chunk.offset() as usize, chunk.size() as usize, chunk.stride());
+    // Size 0 = metadata-only buffer (cursor moved).
+    if len == 0 || stride <= 0 || chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) || w == 0 || h == 0 {
         return None;
     }
-    let s = info.size();
-    let (w, h, stride) = (s.width, s.height, stride as u32);
-    if w == 0 || h == 0 || stride < w * 4 {
+    let ty = datas[0].type_();
+    if ty == spa::buffer::DataType::DmaBuf {
+        let mut planes = [Plane { fd: -1, offset: 0, stride: 0 }; 4];
+        let n = datas.len().min(4);
+        for (p, d) in planes.iter_mut().zip(&datas[..n]) {
+            let c = d.chunk();
+            *p = Plane { fd: d.fd() as _, offset: c.offset(), stride: c.stride().max(0) as u32 };
+        }
+        return Some(Video::Dma(planes, n));
+    }
+    let ty = match ty {
+        spa::buffer::DataType::MemFd => BUF_MEMFD,
+        spa::buffer::DataType::MemPtr => BUF_MEMPTR,
+        _ => return None,
+    };
+    let stride = stride as u32;
+    if stride < w * 4 {
         return None;
     }
     let needed = stride as usize * (h as usize - 1) + w as usize * 4;
-    let bytes = data.data()?;
+    let bytes = datas[0].data()?;
     let end = offset.saturating_add(len).min(bytes.len());
     let pixels = bytes.get(offset..end)?;
     if pixels.len() < needed {
         return None;
     }
     // SAFETY: the mapping outlives the dequeued buffer (caller contract).
-    Some((unsafe { std::slice::from_raw_parts(pixels.as_ptr(), needed) }, stride))
+    Some(Video::Shm(unsafe { std::slice::from_raw_parts(pixels.as_ptr(), needed) }, stride, ty))
 }
 
-fn enum_format(max_fps: u32) -> Object {
+/// One EnumFormat for `formats`. With `modifiers`, a DMA-BUF format: (list, still to fixate).
+fn enum_format(max_fps: u32, formats: &[VideoFormat], modifiers: Option<(&[u64], bool)>) -> Object {
     let id = |v: u32| Value::Id(Id(v));
     let prop = |key: u32, value: Value| Property {
         key,
         flags: PropertyFlags::empty(),
         value,
     };
-    Object {
+    let mut obj = Object {
         type_: SpaTypes::ObjectParamFormat.as_raw(),
         id: ParamType::EnumFormat.as_raw(),
         properties: vec![
@@ -714,11 +952,8 @@ fn enum_format(max_fps: u32) -> Object {
                 Value::Choice(ChoiceValue::Id(Choice(
                     ChoiceFlags::empty(),
                     ChoiceEnum::Enum {
-                        default: Id(VideoFormat::BGRx.as_raw()),
-                        alternatives: vec![
-                            Id(VideoFormat::BGRx.as_raw()),
-                            Id(VideoFormat::BGRA.as_raw()),
-                        ],
+                        default: Id(formats[0].as_raw()),
+                        alternatives: formats.iter().map(|f| Id(f.as_raw())).collect(),
                     },
                 ))),
             ),
@@ -759,7 +994,23 @@ fn enum_format(max_fps: u32) -> Object {
                 ))),
             ),
         ],
+    };
+    if let Some((mods, fixate)) = modifiers {
+        let mut flags = PropertyFlags::MANDATORY;
+        if fixate {
+            flags |= PropertyFlags::from_bits_retain(spa::sys::SPA_POD_PROP_FLAG_DONT_FIXATE);
+        }
+        let mods: Vec<i64> = mods.iter().map(|&m| m as i64).collect();
+        obj.properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags,
+            value: Value::Choice(ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum { default: mods[0], alternatives: mods },
+            ))),
+        });
     }
+    obj
 }
 
 fn serialize(obj: Object) -> Result<Vec<u8>> {
