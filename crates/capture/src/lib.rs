@@ -4,12 +4,18 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{AudioCapture, Capture, capture_app_audio, list_audio_apps, pick};
+pub use linux::{
+    AudioCapture, Capture, capture_all_audio_except, capture_app_audio, list_audio_apps, pick,
+    playing_audio_apps,
+};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{AudioCapture, Capture, capture_app_audio, list_audio_apps, pick};
+pub use windows::{
+    AudioCapture, Capture, capture_all_audio_except, capture_app_audio, list_audio_apps, pick,
+    playing_audio_apps,
+};
 
 /// What the portal picker offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

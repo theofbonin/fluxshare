@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use anyhow::{Result, anyhow, bail};
 use pipewire as pw;
 use pw::link::Link;
-use pw::node::{Node, NodeChangeMask, NodeListener};
+use pw::node::{Node, NodeChangeMask, NodeListener, NodeState};
 use pw::properties::properties;
 use pw::registry::GlobalObject;
 use pw::spa;
@@ -75,11 +75,22 @@ fn connect() -> Result<(
 /// Apps that currently have a playback stream open (playing or paused), one entry per PID,
 /// excluding this process.
 pub fn list_audio_apps() -> Result<Vec<AudioApp>> {
+    list_apps(false)
+}
+
+/// Like `list_audio_apps`, but only apps with a stream that is actually playing right now
+/// (node state RUNNING; paused, corked or idle streams don't count).
+pub fn playing_audio_apps() -> Result<Vec<AudioApp>> {
+    list_apps(true)
+}
+
+fn list_apps(only_running: bool) -> Result<Vec<AudioApp>> {
     let (mainloop, _context, core) = connect()?;
     let registry = core.get_registry_rc()?;
     type Bound = (Node, NodeListener);
     let bound: Rc<RefCell<Vec<Bound>>> = Rc::default();
-    let infos: Rc<RefCell<Vec<Props>>> = Rc::default();
+    // Node id -> (full props, running).
+    let infos: Rc<RefCell<HashMap<u32, (Props, bool)>>> = Rc::default();
     let clients: Rc<RefCell<Clients>> = Rc::default();
 
     let _reg = registry
@@ -99,10 +110,19 @@ pub fn list_audio_apps() -> Result<Vec<AudioApp>> {
                 let Ok(node) = registry.bind::<Node, _>(obj) else {
                     return;
                 };
-                let infos = infos.clone();
+                let (infos, id) = (infos.clone(), obj.id);
                 let listener = node
                     .add_listener_local()
-                    .info(move |info| infos.borrow_mut().push(collect(info.props())))
+                    .info(move |info| {
+                        let mut infos = infos.borrow_mut();
+                        let entry = infos.entry(id).or_default();
+                        if info.change_mask().contains(NodeChangeMask::PROPS) {
+                            entry.0 = collect(info.props());
+                        }
+                        if info.change_mask().contains(NodeChangeMask::STATE) {
+                            entry.1 = matches!(info.state(), NodeState::Running);
+                        }
+                    })
                     .register();
                 bound.borrow_mut().push((node, listener));
             }
@@ -139,7 +159,12 @@ pub fn list_audio_apps() -> Result<Vec<AudioApp>> {
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
     let clients = clients.borrow();
-    for props in infos.borrow().iter() {
+    let mut infos: Vec<_> = infos.borrow_mut().drain().collect();
+    infos.sort_unstable_by_key(|(id, _)| *id);
+    for (_, (props, running)) in &infos {
+        if only_running && !running {
+            continue;
+        }
         let Some(pid) = stream_pid(props, &clients) else {
             continue;
         };
@@ -194,6 +219,35 @@ pub fn capture_app_audio(
     pid: u32,
     on_pcm: impl FnMut(&[i16]) + Send + 'static,
 ) -> Result<AudioCapture> {
+    start(Filter::Only(pid), on_pcm)
+}
+
+/// Capture every application's playback (current and future streams) except processes in
+/// `exclude_pids` (pass our own PID so audio we play isn't echoed back). Same format and
+/// cleanup as `capture_app_audio`. Streams whose PID is unknown are included.
+pub fn capture_all_audio_except(
+    exclude_pids: &[u32],
+    on_pcm: impl FnMut(&[i16]) + Send + 'static,
+) -> Result<AudioCapture> {
+    start(Filter::AllExcept(exclude_pids.to_vec()), on_pcm)
+}
+
+/// Which playback streams to capture.
+enum Filter {
+    Only(u32),
+    AllExcept(Vec<u32>),
+}
+
+impl Filter {
+    fn matches(&self, pid: Option<u32>) -> bool {
+        match self {
+            Filter::Only(p) => pid == Some(*p),
+            Filter::AllExcept(ex) => pid.is_none_or(|p| !ex.contains(&p)),
+        }
+    }
+}
+
+fn start(filter: Filter, on_pcm: impl FnMut(&[i16]) + Send + 'static) -> Result<AudioCapture> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let sink_name = format!(
         "fluxshare-app-audio-{}-{}",
@@ -206,7 +260,7 @@ pub fn capture_app_audio(
     let thread = std::thread::Builder::new()
         .name("pw-app-audio".into())
         .spawn(move || {
-            if let Err(e) = run(pid, sink_name, on_pcm, quit_rx, &ready_tx) {
+            if let Err(e) = run(filter, sink_name, on_pcm, quit_rx, &ready_tx) {
                 let _ = ready_tx.send(Err(e));
             }
         })?;
@@ -234,7 +288,7 @@ type LinkKey = (u32, u32, u32);
 
 struct Worker {
     core: pw::core::CoreRc,
-    pid: u32,
+    filter: Filter,
     sink_name: String,
     sink: Option<Node>,
     sink_id: Option<u32>,
@@ -251,7 +305,7 @@ struct Worker {
 }
 
 fn run(
-    pid: u32,
+    filter: Filter,
     sink_name: String,
     on_pcm: PcmCallback,
     quit_rx: pw::channel::Receiver<()>,
@@ -281,7 +335,7 @@ fn run(
 
     let worker = Rc::new(RefCell::new(Worker {
         core: core.clone(),
-        pid,
+        filter,
         sink_name,
         sink: Some(sink),
         sink_id: None,
@@ -439,7 +493,8 @@ impl Worker {
         };
         let mut desired = HashSet::new();
         for (&node, (_, _, props)) in &self.streams {
-            if props.as_ref().and_then(|p| stream_pid(p, &self.clients)) != Some(self.pid) {
+            let Some(props) = props else { continue };
+            if !self.filter.matches(stream_pid(props, &self.clients)) {
                 continue;
             }
             if let Some((l, r)) = self.pick_ports(node, true) {

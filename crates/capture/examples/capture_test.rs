@@ -2,7 +2,7 @@
 //!
 //! cargo run -p capture --example capture_test -- <screen|window> [out_dir]
 //!
-//! Captures ~5 s, prints frame count/size/fps, writes `<out_dir>/frame.ppm` and saves the
+//! Captures ~5 s, prints frame count/size/fps and how many frames only moved the cursor, writes `<out_dir>/frame.ppm` and saves the
 //! restore token to `<out_dir>/restore_token_<kind>`. Run it again: the token is reused and
 //! the picker should not appear.
 
@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let secs = t0.elapsed().as_secs_f32();
     let size = cap.size();
+    let cursor_only = cap.cursor_only_frames();
     cap.stop();
 
     let s = stats.lock().unwrap();
@@ -82,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         s.frames,
         s.frames as f32 / secs
     );
+    println!("{cursor_only} cursor-only frames (move the mouse: should be > 0 with cursor metadata)");
     for (w, h, stride, bgra) in &s.sizes {
         println!(
             "  format: {w}x{h} stride {stride} {}",

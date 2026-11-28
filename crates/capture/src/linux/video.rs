@@ -1,10 +1,17 @@
 //! Screen/window capture: xdg-desktop-portal ScreenCast (ashpd) + a PipeWire video stream
 //! on its own thread, SHM (MemFd/MemPtr) buffers, BGRx/BGRA.
+//!
+//! The cursor is requested as metadata when the portal supports it, so mouse movement doesn't
+//! make the compositor render and read back a whole new frame: we keep a private copy of the
+//! last frame and draw the cursor onto it ourselves.
 
+use std::cell::RefCell;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
@@ -31,6 +38,7 @@ pub struct Capture {
     size: Arc<AtomicU64>,
     worker: Mutex<Option<Worker>>,
     ended: Arc<tokio::sync::watch::Sender<bool>>,
+    cursor_only: Arc<AtomicU64>,
 }
 
 struct Worker {
@@ -44,6 +52,13 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
         .await
         .context("screencast portal unavailable")?;
     let session = proxy.create_session(Default::default()).await?;
+    // Cursor as metadata: otherwise every mouse move makes the compositor render and read back
+    // a full frame for us.
+    let cursor_mode = match proxy.available_cursor_modes().await {
+        Ok(m) if m.contains(CursorMode::METADATA) => CursorMode::METADATA,
+        _ => CursorMode::EMBEDDED,
+    };
+    tracing::debug!("cursor mode {cursor_mode:?}");
     let sources = match kind {
         SourceKind::Screen => SourceType::MONITOR,
         SourceKind::Window => SourceType::WINDOW,
@@ -53,7 +68,7 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
             &session,
             SelectSourcesOptions::default()
                 .set_sources(sources)
-                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_cursor_mode(cursor_mode)
                 .set_persist_mode(PersistMode::ExplicitlyRevoked)
                 .set_restore_token(restore_token.as_deref()),
         )
@@ -82,6 +97,7 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
         size: Arc::new(AtomicU64::new(pack(w.max(0) as u32, h.max(0) as u32))),
         worker: Mutex::new(None),
         ended: Arc::new(tokio::sync::watch::channel(false).0),
+        cursor_only: Arc::default(),
     })
 }
 
@@ -107,11 +123,13 @@ impl Capture {
         let node_id = self.node_id;
         let size = self.size.clone();
         let ended = self.ended.clone();
+        let cursor_only = self.cursor_only.clone();
         let on_frame: Box<dyn FnMut(&Frame) + Send> = Box::new(on_frame);
         let thread = std::thread::Builder::new()
             .name("pw-video".into())
             .spawn(move || {
-                if let Err(e) = run(fd, node_id, max_fps.max(1), size, ended, on_frame, quit_rx, &ready_tx) {
+                let state = State::new(on_frame, max_fps.max(1), size, ended, cursor_only);
+                if let Err(e) = run(fd, node_id, state, quit_rx, &ready_tx) {
                     let _ = ready_tx.send(Err(e));
                 }
             })?;
@@ -156,6 +174,11 @@ impl Capture {
     /// Stop capturing and close the portal session.
     pub fn stop(self) {}
 
+    /// Frames delivered so far that only moved/changed the cursor (no new screen content).
+    pub fn cursor_only_frames(&self) -> u64 {
+        self.cursor_only.load(Ordering::Relaxed)
+    }
+
     /// Current frame size (portal hint until the stream negotiates, then the real size).
     pub fn size(&self) -> (u32, u32) {
         let v = self.size.load(Ordering::Relaxed);
@@ -199,15 +222,221 @@ struct State {
     info: VideoInfoRaw,
     size: Arc<AtomicU64>,
     ended: Arc<tokio::sync::watch::Sender<bool>>,
+    max_fps: u32,
+    /// Minimum time between cursor-only frames.
+    interval: Duration,
+    /// Buffers dequeued in one `process` call (reused).
+    bufs: Vec<*mut pw::sys::pw_buffer>,
+    cursor: Cursor,
+    /// Private copy of the last frame, only used when the cursor comes as metadata.
+    last: Vec<u8>,
+    last_dims: Option<(u32, u32, u32, bool)>,
+    /// Pixels under the cursor drawn into `last`, and where (x0, y0, x1, y1).
+    under: Vec<u8>,
+    saved: Option<(usize, usize, usize, usize)>,
+    pending: bool,
+    last_emit: Option<Instant>,
+    cursor_only: Arc<AtomicU64>,
+}
+
+impl State {
+    fn new(
+        on_frame: Box<dyn FnMut(&Frame) + Send>,
+        max_fps: u32,
+        size: Arc<AtomicU64>,
+        ended: Arc<tokio::sync::watch::Sender<bool>>,
+        cursor_only: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            on_frame,
+            info: VideoInfoRaw::default(),
+            size,
+            ended,
+            max_fps,
+            interval: Duration::from_secs(1) / max_fps,
+            bufs: Vec::with_capacity(8),
+            cursor: Cursor::default(),
+            last: Vec::new(),
+            last_dims: None,
+            under: Vec::new(),
+            saved: None,
+            pending: false,
+            last_emit: None,
+            cursor_only,
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.last_emit.is_none_or(|t| t.elapsed() >= self.interval)
+    }
+
+    /// Deliver `last` with the cursor drawn on it.
+    fn emit(&mut self, cursor_only: bool) {
+        let Some((w, h, stride, bgra)) = self.last_dims else {
+            return;
+        };
+        let stride_u = stride as usize;
+        if let Some((x0, y0, x1, y1)) = self.saved.take() {
+            let row = (x1 - x0) * 4;
+            for (i, y) in (y0..y1).enumerate() {
+                let o = y * stride_u + x0 * 4;
+                self.last[o..o + row].copy_from_slice(&self.under[i * row..(i + 1) * row]);
+            }
+        }
+        self.saved = self
+            .cursor
+            .draw(&mut self.last, w as usize, h as usize, stride_u, &mut self.under);
+        (self.on_frame)(&Frame {
+            width: w,
+            height: h,
+            stride,
+            data: &self.last,
+            bgra,
+        });
+        self.last_emit = Some(Instant::now());
+        self.pending = false;
+        if cursor_only {
+            self.cursor_only.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        if self.pending && self.due() {
+            self.emit(true);
+        }
+    }
+}
+
+/// Cursor state from `SPA_META_Cursor`, bitmap cached as premultiplied BGRA.
+#[derive(Default)]
+struct Cursor {
+    visible: bool,
+    x: i32,
+    y: i32,
+    hot_x: i32,
+    hot_y: i32,
+    w: usize,
+    h: usize,
+    pixels: Vec<u8>,
+}
+
+/// Room for a cursor meta with a `w`x`h` RGBA bitmap.
+fn cursor_meta_size(w: u32, h: u32) -> i32 {
+    (size_of::<spa::sys::spa_meta_cursor>() + size_of::<spa::sys::spa_meta_bitmap>()) as i32
+        + (w * h * 4) as i32
+}
+
+impl Cursor {
+    /// Apply one buffer's cursor meta. Returns true if anything visible changed.
+    fn update(&mut self, m: &[u8]) -> bool {
+        use spa::sys::{spa_meta_bitmap, spa_meta_cursor};
+        if m.len() < size_of::<spa_meta_cursor>() {
+            return false;
+        }
+        // SAFETY: length checked; the structs are plain integers.
+        let c = unsafe { std::ptr::read_unaligned(m.as_ptr().cast::<spa_meta_cursor>()) };
+        if c.id == 0 {
+            // Cursor not over the shared area.
+            return std::mem::replace(&mut self.visible, false);
+        }
+        let mut changed = !self.visible || (c.position.x, c.position.y) != (self.x, self.y);
+        self.visible = true;
+        (self.x, self.y) = (c.position.x, c.position.y);
+        let bo = c.bitmap_offset as usize;
+        if bo < size_of::<spa_meta_cursor>() || bo + size_of::<spa_meta_bitmap>() > m.len() {
+            return changed; // no new bitmap
+        }
+        let img = &m[bo..];
+        // SAFETY: length checked above.
+        let b = unsafe { std::ptr::read_unaligned(img.as_ptr().cast::<spa_meta_bitmap>()) };
+        if b.format == 0 {
+            return changed; // no new bitmap
+        }
+        changed = true;
+        (self.hot_x, self.hot_y) = (c.hotspot.x, c.hotspot.y);
+        let (w, h) = (b.size.width as usize, b.size.height as usize);
+        let (stride, off) = (b.stride.max(0) as usize, b.offset as usize);
+        let rgba = [
+            (VideoFormat::RGBA, [0, 1, 2, 3]),
+            (VideoFormat::BGRA, [2, 1, 0, 3]),
+            (VideoFormat::ARGB, [1, 2, 3, 0]),
+            (VideoFormat::ABGR, [3, 2, 1, 0]),
+        ]
+        .iter()
+        .find(|(f, _)| f.as_raw() == b.format)
+        .map(|p| p.1);
+        let fits = off >= size_of::<spa_meta_bitmap>()
+            && w > 0
+            && h > 0
+            && stride >= w * 4
+            && off + stride * (h - 1) + w * 4 <= img.len();
+        let (Some([r, g, bl, a]), true) = (rgba, fits) else {
+            (self.w, self.h) = (0, 0); // empty / unsupported: draw nothing
+            return changed;
+        };
+        self.pixels.clear();
+        for row in img[off..].chunks(stride).take(h) {
+            for px in row[..w * 4].as_chunks::<4>().0 {
+                self.pixels.extend_from_slice(&[px[bl], px[g], px[r], px[a]]);
+            }
+        }
+        (self.w, self.h) = (w, h);
+        changed
+    }
+
+    /// Blend the cursor onto a BGRx/BGRA frame, saving the covered pixels into `under`.
+    /// Returns the covered rectangle.
+    fn draw(
+        &self,
+        frame: &mut [u8],
+        fw: usize,
+        fh: usize,
+        stride: usize,
+        under: &mut Vec<u8>,
+    ) -> Option<(usize, usize, usize, usize)> {
+        if !self.visible || self.w == 0 {
+            return None;
+        }
+        let (left, top) = (
+            i64::from(self.x) - i64::from(self.hot_x),
+            i64::from(self.y) - i64::from(self.hot_y),
+        );
+        let x0 = left.clamp(0, fw as i64) as usize;
+        let y0 = top.clamp(0, fh as i64) as usize;
+        let x1 = (left + self.w as i64).clamp(0, fw as i64) as usize;
+        let y1 = (top + self.h as i64).clamp(0, fh as i64) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        under.clear();
+        for y in y0..y1 {
+            let o = y * stride;
+            let dst = &mut frame[o + x0 * 4..o + x1 * 4];
+            under.extend_from_slice(dst);
+            let cy = (y as i64 - top) as usize;
+            let cx = (x0 as i64 - left) as usize;
+            let src = &self.pixels[(cy * self.w + cx) * 4..(cy * self.w + cx + (x1 - x0)) * 4];
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                let inv = 255 - u16::from(s[3]);
+                for k in 0..4 {
+                    let v = u16::from(s[k]) + (u16::from(d[k]) * inv + 127) / 255;
+                    d[k] = v.min(255) as u8;
+                }
+            }
+        }
+        Some((x0, y0, x1, y1))
+    }
 }
 
 fn run(
     fd: OwnedFd,
     node_id: u32,
-    max_fps: u32,
-    size: Arc<AtomicU64>,
-    ended: Arc<tokio::sync::watch::Sender<bool>>,
-    on_frame: Box<dyn FnMut(&Frame) + Send>,
+    state: State,
     quit_rx: pw::channel::Receiver<()>,
     ready_tx: &std::sync::mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
@@ -224,22 +453,27 @@ fn run(
             *pw::keys::MEDIA_ROLE => "Screen",
         },
     )?;
-    let state = State {
-        on_frame,
-        info: VideoInfoRaw::default(),
-        size,
-        ended,
+    let state = Rc::new(RefCell::new(state));
+    // Delivers a throttled cursor-only frame once `max_fps` allows it.
+    let (interval, max_fps) = {
+        let st = state.borrow();
+        (st.interval, st.max_fps)
     };
+    let timer = mainloop.loop_().add_timer({
+        let state = state.clone();
+        move |_| state.borrow_mut().flush_pending()
+    });
+    let _ = timer.update_timer(Some(interval), Some(interval));
     let _listener = stream
         .add_local_listener_with_user_data(state)
         .state_changed(|_, st, old, new| {
             tracing::debug!("video stream {old:?} -> {new:?}");
             if matches!(new, pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected) {
-                st.ended.send_replace(true);
+                st.borrow().ended.send_replace(true);
             }
         })
-        .param_changed(param_changed)
-        .process(process)
+        .param_changed(|stream, st, id, param| param_changed(stream, &mut st.borrow_mut(), id, param))
+        .process(|stream, st| process(stream, &mut st.borrow_mut()))
         .register()?;
 
     let format = serialize(enum_format(max_fps))?;
@@ -307,24 +541,130 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
             },
         ],
     };
-    if let Ok(bytes) = serialize(buffers)
-        && let Some(pod) = Pod::from_bytes(&bytes)
-        && let Err(e) = stream.update_params(&mut [pod])
+    // Cursor position/bitmap as metadata (only filled when the portal cursor mode is METADATA).
+    let meta = Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        properties: vec![
+            Property {
+                key: spa::sys::SPA_PARAM_META_type,
+                flags: PropertyFlags::empty(),
+                value: Value::Id(Id(spa::sys::SPA_META_Cursor)),
+            },
+            Property {
+                key: spa::sys::SPA_PARAM_META_size,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: cursor_meta_size(256, 256),
+                        min: cursor_meta_size(1, 1),
+                        max: cursor_meta_size(512, 512),
+                    },
+                ))),
+            },
+        ],
+    };
+    let (Ok(buffers), Ok(meta)) = (serialize(buffers), serialize(meta)) else {
+        return;
+    };
+    if let (Some(buffers), Some(meta)) = (Pod::from_bytes(&buffers), Pod::from_bytes(&meta))
+        && let Err(e) = stream.update_params(&mut [buffers, meta])
     {
         tracing::warn!("update_params failed: {e}");
     }
 }
 
 fn process(stream: &pw::stream::Stream, st: &mut State) {
-    // Drain the queue and keep only the newest buffer.
-    let mut newest = None;
-    while let Some(b) = stream.dequeue_buffer() {
-        newest = Some(b);
+    // Drain the queue. Video comes from the newest buffer that has any; cursor metadata is
+    // applied from every buffer in order (cursor-only buffers carry no new video).
+    st.bufs.clear();
+    loop {
+        // SAFETY: every dequeued buffer is queued back below.
+        let b = unsafe { stream.dequeue_raw_buffer() };
+        if b.is_null() {
+            break;
+        }
+        st.bufs.push(b);
     }
-    let Some(mut buffer) = newest else { return };
-    let Some(data) = buffer.datas_mut().first_mut() else {
-        return;
-    };
+    let mut video = None;
+    let mut has_meta = false;
+    let mut cursor_changed = false;
+    for i in 0..st.bufs.len() {
+        // SAFETY: a dequeued pw_buffer points to a valid spa_buffer until it is queued back.
+        let sb = unsafe { (*st.bufs[i]).buffer };
+        if sb.is_null() {
+            continue;
+        }
+        if let Some(m) = unsafe { find_meta(sb, spa::sys::SPA_META_Cursor) } {
+            has_meta = true;
+            cursor_changed |= st.cursor.update(m);
+        }
+        if let Some(v) = unsafe { video_data(sb, &st.info) } {
+            video = Some(v);
+        }
+    }
+    let s = st.info.size();
+    let bgra = st.info.format() == VideoFormat::BGRA;
+    if !has_meta {
+        // Cursor embedded by the compositor: hand out the mapped buffer itself.
+        if let Some((data, stride)) = video {
+            (st.on_frame)(&Frame {
+                width: s.width,
+                height: s.height,
+                stride,
+                data,
+                bgra,
+            });
+        }
+    } else if let Some((data, stride)) = video {
+        st.last.clear();
+        st.last.extend_from_slice(data);
+        st.saved = None;
+        st.last_dims = Some((s.width, s.height, stride, bgra));
+        st.emit(false);
+    } else if cursor_changed && st.last_dims.is_some() {
+        if st.due() {
+            st.emit(true);
+        } else {
+            st.pending = true;
+        }
+    }
+    for &b in &st.bufs {
+        // SAFETY: dequeued from this stream above.
+        unsafe { stream.queue_raw_buffer(b) };
+    }
+    st.bufs.clear();
+}
+
+/// The bytes of metadata `ty` of a buffer.
+///
+/// # Safety
+/// `sb` must be a valid buffer that stays dequeued while the slice is used.
+unsafe fn find_meta<'a>(sb: *const spa::sys::spa_buffer, ty: u32) -> Option<&'a [u8]> {
+    let sb = unsafe { &*sb };
+    if sb.metas.is_null() {
+        return None;
+    }
+    let metas = unsafe { std::slice::from_raw_parts(sb.metas, sb.n_metas as usize) };
+    let m = metas.iter().find(|m| m.type_ == ty && !m.data.is_null())?;
+    Some(unsafe { std::slice::from_raw_parts(m.data.cast::<u8>(), m.size as usize) })
+}
+
+/// The frame pixels of a buffer and its stride, if it carries a complete new video frame.
+///
+/// # Safety
+/// `sb` must be a valid, mapped buffer that stays dequeued while the slice is used.
+unsafe fn video_data<'a>(
+    sb: *const spa::sys::spa_buffer,
+    info: &VideoInfoRaw,
+) -> Option<(&'a [u8], u32)> {
+    let sb = unsafe { &*sb };
+    if sb.n_datas == 0 || sb.datas.is_null() {
+        return None;
+    }
+    // SAFETY: `Data` is a transparent wrapper of `spa_data` (pipewire-rs casts the same way).
+    let data = unsafe { &mut *sb.datas.cast::<spa::buffer::Data>() };
     let chunk = data.chunk();
     let (offset, len, stride) = (
         chunk.offset() as usize,
@@ -332,30 +672,22 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
         chunk.stride(),
     );
     if len == 0 || stride <= 0 || chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) {
-        return;
+        return None;
     }
-    let s = st.info.size();
+    let s = info.size();
     let (w, h, stride) = (s.width, s.height, stride as u32);
-    let needed = stride as usize * (h as usize).saturating_sub(1) + w as usize * 4;
     if w == 0 || h == 0 || stride < w * 4 {
-        return;
+        return None;
     }
-    let Some(bytes) = data.data() else { return };
+    let needed = stride as usize * (h as usize - 1) + w as usize * 4;
+    let bytes = data.data()?;
     let end = offset.saturating_add(len).min(bytes.len());
-    let Some(pixels) = bytes.get(offset..end) else {
-        return;
-    };
+    let pixels = bytes.get(offset..end)?;
     if pixels.len() < needed {
-        return;
+        return None;
     }
-    let frame = Frame {
-        width: w,
-        height: h,
-        stride,
-        data: pixels,
-        bgra: st.info.format() == VideoFormat::BGRA,
-    };
-    (st.on_frame)(&frame);
+    // SAFETY: the mapping outlives the dequeued buffer (caller contract).
+    Some((unsafe { std::slice::from_raw_parts(pixels.as_ptr(), needed) }, stride))
 }
 
 fn enum_format(max_fps: u32) -> Object {
@@ -437,4 +769,66 @@ fn serialize(obj: Object) -> Result<Vec<u8>> {
             .0
             .into_inner(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spa::sys::{spa_meta_bitmap, spa_meta_cursor};
+
+    /// Cursor meta bytes: a 2x2 opaque red RGBA bitmap (if `bitmap`) at (x, y), hotspot (1, 1).
+    fn meta(x: i32, y: i32, bitmap: bool) -> Vec<u8> {
+        let (cs, bs) = (size_of::<spa_meta_cursor>(), size_of::<spa_meta_bitmap>());
+        let mut m = vec![0u8; cs + bs + 16];
+        let c = spa_meta_cursor {
+            id: 1,
+            flags: 0,
+            position: spa::sys::spa_point { x, y },
+            hotspot: spa::sys::spa_point { x: 1, y: 1 },
+            bitmap_offset: if bitmap { cs as u32 } else { 0 },
+        };
+        let b = spa_meta_bitmap {
+            format: VideoFormat::RGBA.as_raw(),
+            size: spa::sys::spa_rectangle { width: 2, height: 2 },
+            stride: 8,
+            offset: bs as u32,
+        };
+        unsafe {
+            std::ptr::write_unaligned(m.as_mut_ptr().cast(), c);
+            std::ptr::write_unaligned(m.as_mut_ptr().add(cs).cast(), b);
+        }
+        for px in m[cs + bs..].chunks_mut(4) {
+            px.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        m
+    }
+
+    #[test]
+    fn cursor_drawn_moved_and_restored() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let on_frame = Box::new(move |f: &Frame| *s.lock().unwrap() = f.data.to_vec());
+        let mut st = State::new(on_frame, 30, Arc::default(), Arc::default(), Arc::default());
+        // 4x4 BGRx frame, stride 20, all grey.
+        st.last = vec![100; 20 * 3 + 16];
+        st.last_dims = Some((4, 4, 20, false));
+        let px = |d: &[u8], x: usize, y: usize| d[y * 20 + x * 4..y * 20 + x * 4 + 4].to_vec();
+
+        assert!(st.cursor.update(&meta(1, 1, true)));
+        st.emit(false);
+        let d = seen.lock().unwrap().clone();
+        assert_eq!(px(&d, 0, 0), [0, 0, 255, 255]); // red in BGR order
+        assert_eq!(px(&d, 1, 1), [0, 0, 255, 255]);
+        assert_eq!(px(&d, 2, 2), [100; 4]);
+
+        // Position-only update (bitmap cached): old spot restored, new spot drawn.
+        assert!(st.cursor.update(&meta(3, 3, false)));
+        assert!(!st.cursor.update(&meta(3, 3, false)));
+        st.emit(true);
+        let d = seen.lock().unwrap().clone();
+        assert_eq!(px(&d, 0, 0), [100; 4]);
+        assert_eq!(px(&d, 2, 2), [0, 0, 255, 255]);
+        assert_eq!(px(&d, 3, 3), [0, 0, 255, 255]);
+        assert_eq!(st.cursor_only.load(Ordering::Relaxed), 1);
+    }
 }
