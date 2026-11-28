@@ -194,7 +194,7 @@ struct ShareInner {
 }
 
 struct VideoState {
-    /// Full-size I420 planes, only used when the frame must be scaled down.
+    /// Output-size ARGB, only used when the frame must be scaled down (reused, sized once).
     scratch: Vec<u8>,
     last: Option<Instant>,
 }
@@ -232,15 +232,12 @@ impl ShareHandle {
             let (y, u, v) = out.data_mut();
             yuv_helper::argb_to_i420(frame.data, frame.stride, y, sy, u, su, v, sv, w as i32, h as i32);
         } else {
-            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-            let (ylen, clen) = ((w * h) as usize, (cw * ch) as usize);
-            st.scratch.resize(ylen + 2 * clen, 0);
-            let (y, rest) = st.scratch.split_at_mut(ylen);
-            let (u, v) = rest.split_at_mut(clen);
-            yuv_helper::argb_to_i420(frame.data, frame.stride, y, w, u, cw, v, cw, w as i32, h as i32);
-            let src = yuv::Planes { y, u, v, stride_y: w, stride_u: cw, stride_v: cw };
-            let strides = out.strides();
-            yuv::scale_i420(&src, w, h, out.data_mut(), strides, dw, dh);
+            // Scale in ARGB first, then convert only the output-size pixels (Chromium's order).
+            st.scratch.resize((dw * dh * 4) as usize, 0);
+            yuv::scale_argb(frame.data, frame.stride, w, h, &mut st.scratch, dw, dh);
+            let (sy, su, sv) = out.strides();
+            let (y, u, v) = out.data_mut();
+            yuv_helper::argb_to_i420(&st.scratch, dw * 4, y, sy, u, su, v, sv, dw as i32, dh as i32);
         }
         drop(st);
 

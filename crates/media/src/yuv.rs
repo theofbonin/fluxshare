@@ -32,6 +32,18 @@ unsafe extern "C" {
         dst_height: i32,
         filtering: i32,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ARGBScale(
+        src_argb: *const u8,
+        src_stride_argb: i32,
+        src_width: i32,
+        src_height: i32,
+        dst_argb: *mut u8,
+        dst_stride_argb: i32,
+        dst_width: i32,
+        dst_height: i32,
+        filtering: i32,
+    ) -> i32;
 }
 
 const FILTER_BOX: i32 = 3;
@@ -71,6 +83,27 @@ pub(crate) fn scale_i420(
             dst_strides.1 as i32,
             dv.as_mut_ptr(),
             dst_strides.2 as i32,
+            dw as i32,
+            dh as i32,
+            FILTER_BOX,
+        )
+    };
+    debug_assert_eq!(r, 0);
+}
+
+/// Scales 32-bit ARGB/BGRx `src` (sw x sh, `stride` bytes per row) into tightly packed `dst` (dw x dh).
+pub(crate) fn scale_argb(src: &[u8], stride: u32, sw: u32, sh: u32, dst: &mut [u8], dw: u32, dh: u32) {
+    assert!(src.len() >= stride as usize * (sh as usize - 1) + sw as usize * 4);
+    assert!(dst.len() >= (dw * dh * 4) as usize);
+    // SAFETY: buffer sizes checked above; libyuv only reads/writes inside them.
+    let r = unsafe {
+        ARGBScale(
+            src.as_ptr(),
+            stride as i32,
+            sw as i32,
+            sh as i32,
+            dst.as_mut_ptr(),
+            (dw * 4) as i32,
             dw as i32,
             dh as i32,
             FILTER_BOX,
