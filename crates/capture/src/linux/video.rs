@@ -93,7 +93,9 @@ impl Capture {
 
     /// Start the PipeWire stream. `on_frame` runs on the capture thread for every new frame.
     /// Can only be called once per `Capture`.
-    pub fn start(&self, on_frame: impl FnMut(&Frame) + Send + 'static) -> Result<()> {
+    /// `max_fps` caps how often the compositor copies a frame for us (it does that work on its own
+    /// main thread, so uncapped capture of a high-refresh monitor makes the whole desktop stutter).
+    pub fn start(&self, max_fps: u32, on_frame: impl FnMut(&Frame) + Send + 'static) -> Result<()> {
         let fd = self
             .fd
             .lock()
@@ -109,7 +111,7 @@ impl Capture {
         let thread = std::thread::Builder::new()
             .name("pw-video".into())
             .spawn(move || {
-                if let Err(e) = run(fd, node_id, size, ended, on_frame, quit_rx, &ready_tx) {
+                if let Err(e) = run(fd, node_id, max_fps.max(1), size, ended, on_frame, quit_rx, &ready_tx) {
                     let _ = ready_tx.send(Err(e));
                 }
             })?;
@@ -202,6 +204,7 @@ struct State {
 fn run(
     fd: OwnedFd,
     node_id: u32,
+    max_fps: u32,
     size: Arc<AtomicU64>,
     ended: Arc<tokio::sync::watch::Sender<bool>>,
     on_frame: Box<dyn FnMut(&Frame) + Send>,
@@ -239,7 +242,7 @@ fn run(
         .process(process)
         .register()?;
 
-    let format = serialize(enum_format())?;
+    let format = serialize(enum_format(max_fps))?;
     let mut params = [Pod::from_bytes(&format).ok_or_else(|| anyhow!("bad format pod"))?];
     stream.connect(
         spa::utils::Direction::Input,
@@ -281,17 +284,28 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
     let buffers = Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![Property {
-            key: spa::sys::SPA_PARAM_BUFFERS_dataType,
-            flags: PropertyFlags::empty(),
-            value: Value::Choice(ChoiceValue::Int(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Flags {
-                    default: data_types,
-                    flags: vec![data_types],
-                },
-            ))),
-        }],
+        properties: vec![
+            Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: data_types,
+                        flags: vec![data_types],
+                    },
+                ))),
+            },
+            // Each buffer is a full-resolution frame; a few are enough since we only keep the newest.
+            Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_buffers,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range { default: 3, min: 2, max: 4 },
+                ))),
+            },
+        ],
     };
     if let Ok(bytes) = serialize(buffers)
         && let Some(pod) = Pod::from_bytes(&bytes)
@@ -344,7 +358,7 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
     (st.on_frame)(&frame);
 }
 
-fn enum_format() -> Object {
+fn enum_format(max_fps: u32) -> Object {
     let id = |v: u32| Value::Id(Id(v));
     let prop = |key: u32, value: Value| Property {
         key,
@@ -396,14 +410,19 @@ fn enum_format() -> Object {
                     },
                 ))),
             ),
+            // Variable framerate, throttled by the compositor to at most `max_fps`.
             prop(
                 FormatProperties::VideoFramerate.as_raw(),
+                Value::Fraction(Fraction { num: 0, denom: 1 }),
+            ),
+            prop(
+                FormatProperties::VideoMaxFramerate.as_raw(),
                 Value::Choice(ChoiceValue::Fraction(Choice(
                     ChoiceFlags::empty(),
                     ChoiceEnum::Range {
-                        default: Fraction { num: 30, denom: 1 },
-                        min: Fraction { num: 0, denom: 1 },
-                        max: Fraction { num: 60, denom: 1 },
+                        default: Fraction { num: max_fps, denom: 1 },
+                        min: Fraction { num: 1, denom: 1 },
+                        max: Fraction { num: max_fps, denom: 1 },
                     },
                 ))),
             ),

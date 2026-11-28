@@ -53,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
         ppm: None,
     }));
     let s = stats.clone();
-    cap.start(move |f| {
+    cap.start(30, move |f| {
         let mut s = s.lock().unwrap();
         s.frames += 1;
         let key = (f.width, f.height, f.stride, f.bgra);

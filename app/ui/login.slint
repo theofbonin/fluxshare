@@ -62,13 +62,23 @@ export component LoginScreen inherits Rectangle {
                             horizontal-alignment: center;
                             wrap: word-wrap;
                         }
-                        Text {
+                        code-text := TextInput {
                             text: UiState.login-code;
+                            read-only: true;
                             font-size: 28px;
                             font-weight: 700;
                             letter-spacing: 2px;
                             color: Theme.text;
                             horizontal-alignment: center;
+                        }
+                        Button {
+                            text: "Copy code";
+                            clicked => {
+                                code-text.select-all();
+                                code-text.copy();
+                                code-text.clear-selection();
+                                self.text = "Copied";
+                            }
                         }
                         HorizontalLayout {
                             alignment: center;

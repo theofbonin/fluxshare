@@ -640,7 +640,7 @@ impl State {
             Err(e) => return self.ui.send(Ev::Error(format!("Could not publish the stream: {e:#}"))),
         };
         let video = handle.clone();
-        let started = cap.start(move |f| {
+        let started = cap.start(fps, move |f| {
             let format = if f.bgra { PixelFormat::Bgra } else { PixelFormat::Bgrx };
             video.push_video(&VideoFrame { width: f.width, height: f.height, stride: f.stride, data: f.data, format });
         });

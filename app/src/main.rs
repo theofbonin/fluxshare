@@ -26,6 +26,20 @@ fn main() -> anyhow::Result<()> {
         backend::spawn(real::RealBackend, rx, sink)?;
     }
 
+    // Slint's software renderer breaks when the window moves to a monitor with a different scale
+    // (known upstream bug). Pin the scale once the window has its initial one; later monitor
+    // changes are then handled as plain resizes.
+    if std::env::var_os("SLINT_SCALE_FACTOR").is_none() {
+        let weak = app.as_weak();
+        slint::Timer::single_shot(std::time::Duration::from_millis(1500), move || {
+            if let Some(app) = weak.upgrade() {
+                let scale = app.window().scale_factor();
+                // SAFETY: only the UI thread touches the environment after startup.
+                unsafe { std::env::set_var("SLINT_SCALE_FACTOR", scale.to_string()) };
+            }
+        });
+    }
+
     app.run()?;
     Ok(())
 }

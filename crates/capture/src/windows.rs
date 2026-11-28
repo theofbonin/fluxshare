@@ -15,7 +15,7 @@ impl Capture {
         None
     }
 
-    pub fn start(&self, _on_frame: impl FnMut(&Frame) + Send + 'static) -> Result<()> {
+    pub fn start(&self, _max_fps: u32, _on_frame: impl FnMut(&Frame) + Send + 'static) -> Result<()> {
         bail!("screen capture is not implemented on Windows yet")
     }
 
