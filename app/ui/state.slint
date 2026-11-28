@@ -1,0 +1,62 @@
+export struct GuildItem { id: string, name: string, initials: string }
+export struct MemberItem { id: string, name: string, live: bool, me: bool }
+export struct ChannelItem { id: string, name: string, members: [MemberItem] }
+export struct AudioAppItem { pid: int, name: string }
+export enum LoginStage { start, browser, mfa }
+
+// Single shared state + callbacks; Rust drives it from src/ui.rs.
+export global UiState {
+    // login
+    in-out property <bool> logged-in;
+    in-out property <LoginStage> login-stage;
+    in-out property <bool> login-busy;
+    in-out property <string> login-code;
+    in-out property <string> login-error;
+    in-out property <string> user-name;
+
+    // servers / channels
+    in-out property <[GuildItem]> guilds;
+    in-out property <string> selected-guild;
+    in-out property <string> selected-guild-name;
+    in-out property <[ChannelItem]> channels;
+    in-out property <string> current-channel;     // joined channel id, "" = none
+    in-out property <string> current-channel-name;
+    in-out property <string> error-text;
+
+    // sharing
+    in-out property <bool> sharing;
+    in-out property <string> share-status;
+    in-out property <bool> picking-audio;
+    in-out property <[AudioAppItem]> audio-apps;
+
+    // watching
+    in-out property <string> watching;            // user id, "" = none
+    in-out property <string> watching-name;
+    in-out property <image> frame;
+    in-out property <float> volume: 100;
+    in-out property <bool> fullscreen;
+
+    // settings
+    in-out property <bool> settings-open;
+    in-out property <int> quality: 1;              // 0 = 720p30, 1 = 1080p30, 2 = 1080p60
+
+    callback browser-login();
+    callback cancel-login();
+    callback password-login(string, string);
+    callback submit-mfa(string);
+    callback select-guild(string);
+    callback join-channel(string);
+    callback leave();
+    callback share-screen();
+    callback share-window();
+    callback pick-audio(int);                      // pid, -1 = no audio
+    callback cancel-audio-pick();
+    callback stop-share();
+    callback watch(string);
+    callback close-watch();
+    callback volume-changed(float);
+    callback toggle-fullscreen();
+    callback view-resized(float, float);           // physical pixels
+    callback set-quality(int);
+    callback logout();
+}

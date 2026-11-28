@@ -1,0 +1,184 @@
+import { Button, Slider } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { UiState } from "state.slint";
+
+component Card inherits Rectangle {
+    in property <length> card-width: 320px;
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: root.card-width;
+                background: Theme.panel;
+                border-radius: 8px;
+                @children
+            }
+        }
+    }
+}
+
+component PickRow inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: 32px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.selected : Theme.surface;
+    HorizontalLayout {
+        padding-left: 10px;
+        Text {
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component AudioPicker inherits Card {
+    VerticalLayout {
+        padding: 16px;
+        spacing: 6px;
+        Text {
+            text: "Include audio from";
+            color: Theme.text;
+            font-weight: 600;
+        }
+        for a in UiState.audio-apps: PickRow {
+            text: a.name;
+            clicked => { UiState.pick-audio(a.pid); }
+        }
+        PickRow {
+            text: "No audio";
+            clicked => { UiState.pick-audio(-1); }
+        }
+        Button {
+            text: "Cancel";
+            clicked => { UiState.cancel-audio-pick(); }
+        }
+    }
+}
+
+component SettingsView inherits Card {
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text {
+            text: "Settings";
+            color: Theme.text;
+            font-size: 16px;
+            font-weight: 600;
+        }
+        Text {
+            text: "Stream quality";
+            color: Theme.muted;
+            font-size: 12px;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            for q[i] in ["720p30", "1080p30", "1080p60"]: Button {
+                text: q;
+                primary: UiState.quality == i;
+                clicked => {
+                    UiState.quality = i;
+                    UiState.set-quality(i);
+                }
+            }
+        }
+        Text {
+            text: "Signed in as " + UiState.user-name;
+            color: Theme.muted;
+            font-size: 12px;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: "Log out";
+                clicked => { UiState.logout(); }
+            }
+            Button {
+                text: "Done";
+                primary: true;
+                clicked => { UiState.settings-open = false; }
+            }
+        }
+    }
+}
+
+component VideoView inherits VerticalLayout {
+    Rectangle {
+        background: black;
+        vertical-stretch: 1;
+        init => { UiState.view-resized(self.width / 1phx, self.height / 1phx); }
+        changed width => { UiState.view-resized(self.width / 1phx, self.height / 1phx); }
+        changed height => { UiState.view-resized(self.width / 1phx, self.height / 1phx); }
+        Image {
+            width: 100%;
+            height: 100%;
+            source: UiState.frame;
+            image-fit: contain;
+        }
+    }
+    Rectangle {
+        height: 44px;
+        background: Theme.panel;
+        HorizontalLayout {
+            padding: 6px;
+            padding-left: 12px;
+            spacing: 8px;
+            Text {
+                text: UiState.watching-name;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: "Volume";
+                color: Theme.muted;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            Slider {
+                width: 120px;
+                minimum: 0;
+                maximum: 100;
+                value <=> UiState.volume;
+                changed(v) => { UiState.volume-changed(v); }
+            }
+            Button {
+                text: UiState.fullscreen ? "Exit fullscreen" : "Fullscreen";
+                clicked => { UiState.toggle-fullscreen(); }
+            }
+            Button {
+                text: "Close";
+                clicked => { UiState.close-watch(); }
+            }
+        }
+    }
+}
+
+export component MainArea inherits Rectangle {
+    background: Theme.surface;
+    property <int> view: UiState.settings-open ? 1 : UiState.picking-audio ? 2 : UiState.watching != "" ? 3 : 0;
+    if view == 0: Text {
+        text: UiState.current-channel == "" ? "Pick a voice channel to join" : "Click a LIVE member to watch their stream";
+        color: Theme.muted;
+    }
+    if view == 1: SettingsView {
+        width: 100%;
+        height: 100%;
+    }
+    if view == 2: AudioPicker {
+        width: 100%;
+        height: 100%;
+    }
+    if view == 3: VideoView {
+        width: 100%;
+        height: 100%;
+    }
+}

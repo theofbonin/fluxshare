@@ -1,0 +1,31 @@
+import { Theme } from "theme.slint";
+import { UiState } from "state.slint";
+import { LoginScreen } from "login.slint";
+import { GuildBar, ChannelPanel } from "panels.slint";
+import { MainArea } from "main_area.slint";
+
+export { UiState }
+
+export component AppWindow inherits Window {
+    title: "FluxShare";
+    preferred-width: 960px;
+    preferred-height: 600px;
+    min-width: 640px;
+    min-height: 420px;
+    background: Theme.bg;
+    default-font-size: 14px;
+
+    if !UiState.logged-in: LoginScreen {
+        width: 100%;
+        height: 100%;
+    }
+    if UiState.logged-in: HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        if !UiState.fullscreen: GuildBar { }
+        if !UiState.fullscreen: ChannelPanel { }
+        MainArea {
+            horizontal-stretch: 1;
+        }
+    }
+}

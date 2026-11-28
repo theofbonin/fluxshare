@@ -1,0 +1,185 @@
+//! UI <-> backend contract. The UI sends [`UiCommand`]s over a channel; the backend answers with
+//! [`BackendEvent`]s through [`UiSink`] and pushes watched-stream frames through [`FrameSink`].
+//! Everything here is `Send`; slint types are only touched on the UI thread.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use slint::{Rgba8Pixel, SharedPixelBuffer};
+use tokio::sync::mpsc;
+
+use crate::ui::{self, AppWindow};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    P720_30,
+    P1080_30,
+    P1080_60,
+}
+
+impl Quality {
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            0 => Self::P720_30,
+            2 => Self::P1080_60,
+            _ => Self::P1080_30,
+        }
+    }
+
+    /// (width, height, fps)
+    pub fn params(self) -> (u32, u32, u32) {
+        match self {
+            Self::P720_30 => (1280, 720, 30),
+            Self::P1080_30 => (1920, 1080, 30),
+            Self::P1080_60 => (1920, 1080, 60),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum UiCommand {
+    BrowserLogin,
+    /// Cancels browser polling or leaves the MFA step.
+    CancelLogin,
+    PasswordLogin { email: String, password: String },
+    Mfa { code: String },
+    SelectGuild(String),
+    Join { guild_id: String, channel_id: String },
+    Leave,
+    ShareScreen,
+    /// Backend picks the window (portal), then answers with [`BackendEvent::AudioApps`].
+    ShareWindow,
+    /// Answer to the audio question: `None` = no audio. Starts the window share.
+    ShareWindowAudio(Option<u32>),
+    /// Audio question dismissed: abort the window share.
+    CancelShareWindow,
+    StopShare,
+    Watch(String),
+    StopWatch,
+    /// 0.0 ..= 1.0
+    SetVolume(f32),
+    /// Physical pixel size of the video view; scale decoded frames to fit inside it.
+    ViewSize { width: u32, height: u32 },
+    SetQuality(Quality),
+    Logout,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuildInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberInfo {
+    pub id: String,
+    pub name: String,
+    pub live: bool,
+    pub me: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelInfo {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<MemberInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioAppInfo {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub enum BackendEvent {
+    /// Browser login started: show `code`, open `url` (if non-empty).
+    BrowserLoginCode { code: String, url: String },
+    MfaRequired,
+    LoginError(String),
+    LoggedIn { user_name: String },
+    LoggedOut,
+    Guilds(Vec<GuildInfo>),
+    /// Full voice-channel list (with members) of a guild; the UI shows that guild.
+    Channels { guild_id: String, channels: Vec<ChannelInfo> },
+    Joined { channel_id: String, channel_name: String },
+    Left,
+    AudioApps(Vec<AudioAppInfo>),
+    ShareStarted { status: String },
+    ShareStopped,
+    WatchStarted { user_id: String, name: String },
+    WatchEnded,
+    Error(String),
+}
+
+/// A backend runs on the tokio thread until the command channel closes.
+pub trait Backend: Send + 'static {
+    fn run(self, cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiSink) -> impl Future<Output = ()> + Send;
+}
+
+/// Starts `backend` on its own thread with a small multi-thread tokio runtime.
+pub fn spawn<B: Backend>(backend: B, cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiSink) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    std::thread::Builder::new()
+        .name("backend".into())
+        .spawn(move || rt.block_on(backend.run(cmds, ui)))?;
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct UiSink {
+    app: slint::Weak<AppWindow>,
+}
+
+impl UiSink {
+    pub fn new(app: slint::Weak<AppWindow>) -> Self {
+        Self { app }
+    }
+
+    pub fn send(&self, ev: BackendEvent) {
+        let _ = self.app.upgrade_in_event_loop(move |app| ui::apply(&app, ev));
+    }
+
+    /// One sink per watched stream.
+    pub fn frame_sink(&self) -> FrameSink {
+        FrameSink { app: self.app.clone(), slot: Arc::default(), bufs: [None, None], next: 0 }
+    }
+}
+
+type Frame = SharedPixelBuffer<Rgba8Pixel>;
+
+/// Pushes RGBA frames to the video view. Latest frame wins (queue depth 1); two buffers are
+/// reused so steady-state playback neither allocates nor copies beyond the caller's own write.
+pub struct FrameSink {
+    app: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Option<Frame>>>,
+    bufs: [Option<Frame>; 2],
+    next: usize,
+}
+
+impl FrameSink {
+    /// `fill` writes `width * height` tightly packed RGBA pixels (stride = width * 4).
+    pub fn push(&mut self, width: u32, height: u32, fill: impl FnOnce(&mut [u8])) {
+        let mut buf = match self.bufs[self.next].take() {
+            Some(b) if b.width() == width && b.height() == height => b,
+            _ => Frame::new(width, height),
+        };
+        // Copy-on-write only if the UI still holds this buffer (rare: it shows the other one).
+        fill(buf.make_mut_bytes());
+        self.bufs[self.next] = Some(buf.clone());
+        self.next ^= 1;
+
+        let was_empty = self.slot.lock().unwrap().replace(buf).is_none();
+        if was_empty {
+            let slot = self.slot.clone();
+            let _ = self.app.upgrade_in_event_loop(move |app| {
+                if let Some(buf) = slot.lock().unwrap().take() {
+                    ui::show_frame(&app, buf);
+                }
+            });
+        }
+    }
+}

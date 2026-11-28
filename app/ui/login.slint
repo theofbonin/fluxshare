@@ -1,0 +1,128 @@
+import { Button, LineEdit, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { UiState, LoginStage } from "state.slint";
+
+export component LoginScreen inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 340px;
+                background: Theme.panel;
+                border-radius: 8px;
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 12px;
+                    Text {
+                        text: "FluxShare";
+                        font-size: 22px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                    }
+
+                    if UiState.login-stage == LoginStage.start: VerticalLayout {
+                        spacing: 10px;
+                        Button {
+                            text: "Log in with browser";
+                            primary: true;
+                            enabled: !UiState.login-busy;
+                            clicked => { UiState.browser-login(); }
+                        }
+                        Text {
+                            text: "or with email";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                        email := LineEdit {
+                            placeholder-text: "Email";
+                            enabled: !UiState.login-busy;
+                        }
+                        pw := LineEdit {
+                            placeholder-text: "Password";
+                            input-type: password;
+                            enabled: !UiState.login-busy;
+                            accepted => { UiState.password-login(email.text, pw.text); }
+                        }
+                        Button {
+                            text: UiState.login-busy ? "Logging in…" : "Log in";
+                            enabled: !UiState.login-busy && email.text != "" && pw.text != "";
+                            clicked => { UiState.password-login(email.text, pw.text); }
+                        }
+                    }
+
+                    if UiState.login-stage == LoginStage.browser: VerticalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: "Finish logging in in your browser.\nCheck that it shows this code:";
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: UiState.login-code;
+                            font-size: 28px;
+                            font-weight: 700;
+                            letter-spacing: 2px;
+                            color: Theme.text;
+                            horizontal-alignment: center;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            Spinner {
+                                indeterminate: true;
+                                width: 18px;
+                                height: 18px;
+                            }
+                            Text {
+                                text: "Waiting for browser…";
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Button {
+                            text: "Cancel";
+                            clicked => { UiState.cancel-login(); }
+                        }
+                    }
+
+                    if UiState.login-stage == LoginStage.mfa: VerticalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: "Enter your authenticator code or a backup code.";
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        code := LineEdit {
+                            placeholder-text: "Code";
+                            enabled: !UiState.login-busy;
+                            accepted => { UiState.submit-mfa(code.text); }
+                        }
+                        Button {
+                            text: "Verify";
+                            primary: true;
+                            enabled: !UiState.login-busy && code.text != "";
+                            clicked => { UiState.submit-mfa(code.text); }
+                        }
+                        Button {
+                            text: "Back";
+                            clicked => { UiState.cancel-login(); }
+                        }
+                    }
+
+                    if UiState.login-error != "": Text {
+                        text: UiState.login-error;
+                        color: Theme.error;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

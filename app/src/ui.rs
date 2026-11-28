@@ -1,0 +1,318 @@
+//! Binds the slint UI to the backend: callbacks -> [`UiCommand`], [`BackendEvent`] -> properties.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::backend::{BackendEvent, ChannelInfo, Quality, UiCommand};
+
+slint::include_modules!();
+
+pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
+    let s = app.global::<UiState>();
+    let send = move |c: UiCommand| {
+        let _ = tx.send(c);
+    };
+
+    // on!(setter, (callback args), |app, state| -> Option<UiCommand>)
+    macro_rules! on {
+        ($setter:ident, ($($arg:ident),*), |$app:ident, $st:ident| $body:expr) => {{
+            let send = send.clone();
+            let weak = app.as_weak();
+            s.$setter(move |$($arg),*| {
+                #[allow(unused_variables)]
+                let Some($app) = weak.upgrade() else { return };
+                #[allow(unused_variables)]
+                let $st = $app.global::<UiState>();
+                if let Some(cmd) = $body {
+                    send(cmd);
+                }
+            });
+        }};
+    }
+
+    on!(on_browser_login, (), |app, s| {
+        s.set_login_error(SharedString::new());
+        s.set_login_busy(true);
+        Some(UiCommand::BrowserLogin)
+    });
+    on!(on_cancel_login, (), |app, s| {
+        s.set_login_stage(LoginStage::Start);
+        s.set_login_busy(false);
+        Some(UiCommand::CancelLogin)
+    });
+    on!(on_password_login, (email, password), |app, s| {
+        s.set_login_error(SharedString::new());
+        s.set_login_busy(true);
+        Some(UiCommand::PasswordLogin { email: email.to_string(), password: password.to_string() })
+    });
+    on!(on_submit_mfa, (code), |app, s| {
+        s.set_login_error(SharedString::new());
+        s.set_login_busy(true);
+        Some(UiCommand::Mfa { code: code.trim().to_string() })
+    });
+    on!(on_select_guild, (id), |app, s| Some(UiCommand::SelectGuild(id.to_string())));
+    on!(on_join_channel, (id), |app, s| {
+        Some(UiCommand::Join { guild_id: s.get_selected_guild().to_string(), channel_id: id.to_string() })
+    });
+    on!(on_leave, (), |app, s| Some(UiCommand::Leave));
+    on!(on_share_screen, (), |app, s| Some(UiCommand::ShareScreen));
+    on!(on_share_window, (), |app, s| Some(UiCommand::ShareWindow));
+    on!(on_pick_audio, (pid), |app, s| {
+        s.set_picking_audio(false);
+        Some(UiCommand::ShareWindowAudio(u32::try_from(pid).ok()))
+    });
+    on!(on_cancel_audio_pick, (), |app, s| {
+        s.set_picking_audio(false);
+        Some(UiCommand::CancelShareWindow)
+    });
+    on!(on_stop_share, (), |app, s| Some(UiCommand::StopShare));
+    on!(on_watch, (id), |app, s| {
+        (s.get_watching() != id).then(|| UiCommand::Watch(id.to_string()))
+    });
+    on!(on_close_watch, (), |app, s| {
+        end_watch(&app);
+        Some(UiCommand::StopWatch)
+    });
+    on!(on_volume_changed, (v), |app, s| Some(UiCommand::SetVolume(v / 100.0)));
+    on!(on_toggle_fullscreen, (), |app, s| {
+        set_fullscreen(&app, !s.get_fullscreen());
+        None
+    });
+    on!(on_set_quality, (i), |app, s| Some(UiCommand::SetQuality(Quality::from_index(i))));
+    on!(on_logout, (), |app, s| Some(UiCommand::Logout));
+
+    // Deduplicate view-size reports (layout can fire width and height changes separately).
+    let last = Rc::new(Cell::new((0u32, 0u32)));
+    on!(on_view_resized, (w, h), |app, s| {
+        let size = (w.round().max(0.0) as u32, h.round().max(0.0) as u32);
+        (size.0 > 0 && size.1 > 0 && last.replace(size) != size)
+            .then_some(UiCommand::ViewSize { width: size.0, height: size.1 })
+    });
+}
+
+pub fn apply(app: &AppWindow, ev: BackendEvent) {
+    let s = app.global::<UiState>();
+    match ev {
+        BackendEvent::BrowserLoginCode { code, url } => {
+            s.set_login_busy(false);
+            s.set_login_code(code.into());
+            s.set_login_stage(LoginStage::Browser);
+            if !url.is_empty() {
+                open_url(&url);
+            }
+        }
+        BackendEvent::MfaRequired => {
+            s.set_login_busy(false);
+            s.set_login_stage(LoginStage::Mfa);
+        }
+        BackendEvent::LoginError(e) => {
+            s.set_login_busy(false);
+            if s.get_login_stage() == LoginStage::Browser {
+                s.set_login_stage(LoginStage::Start);
+            }
+            s.set_login_error(e.into());
+        }
+        BackendEvent::LoggedIn { user_name } => {
+            s.set_login_busy(false);
+            s.set_login_error(SharedString::new());
+            s.set_login_stage(LoginStage::Start);
+            s.set_user_name(user_name.into());
+            s.set_logged_in(true);
+        }
+        BackendEvent::LoggedOut => {
+            end_watch(app);
+            s.set_logged_in(false);
+            s.set_settings_open(false);
+            s.set_picking_audio(false);
+            s.set_sharing(false);
+            s.set_current_channel(SharedString::new());
+            s.set_selected_guild(SharedString::new());
+            s.set_selected_guild_name(SharedString::new());
+            s.set_guilds(ModelRc::default());
+            s.set_channels(ModelRc::default());
+            s.set_error_text(SharedString::new());
+        }
+        BackendEvent::Guilds(guilds) => {
+            let items: Vec<GuildItem> = guilds
+                .into_iter()
+                .map(|g| GuildItem { initials: initials(&g.name).into(), id: g.id.into(), name: g.name.into() })
+                .collect();
+            s.set_guilds(ModelRc::new(VecModel::from(items)));
+            refresh_guild_name(&s);
+        }
+        BackendEvent::Channels { guild_id, channels } => {
+            s.set_selected_guild(guild_id.into());
+            s.set_channels(channel_model(channels));
+            refresh_guild_name(&s);
+        }
+        BackendEvent::Joined { channel_id, channel_name } => {
+            s.set_current_channel(channel_id.into());
+            s.set_current_channel_name(channel_name.into());
+        }
+        BackendEvent::Left => {
+            end_watch(app);
+            s.set_current_channel(SharedString::new());
+            s.set_sharing(false);
+            s.set_picking_audio(false);
+        }
+        BackendEvent::AudioApps(apps) => {
+            let items: Vec<AudioAppItem> =
+                apps.into_iter().map(|a| AudioAppItem { pid: a.pid as i32, name: a.name.into() }).collect();
+            s.set_audio_apps(ModelRc::new(VecModel::from(items)));
+            s.set_settings_open(false);
+            s.set_picking_audio(true);
+        }
+        BackendEvent::ShareStarted { status } => {
+            s.set_share_status(status.into());
+            s.set_sharing(true);
+        }
+        BackendEvent::ShareStopped => s.set_sharing(false),
+        BackendEvent::WatchStarted { user_id, name } => {
+            s.set_frame(Image::default());
+            s.set_watching_name(name.into());
+            s.set_watching(user_id.into());
+            s.set_settings_open(false);
+        }
+        BackendEvent::WatchEnded => end_watch(app),
+        BackendEvent::Error(e) => {
+            s.set_login_busy(false);
+            s.set_error_text(e.into());
+        }
+    }
+}
+
+/// Called on the UI thread with the latest decoded frame; the buffer is moved, not copied.
+pub fn show_frame(app: &AppWindow, buf: SharedPixelBuffer<Rgba8Pixel>) {
+    let s = app.global::<UiState>();
+    if !s.get_watching().is_empty() {
+        s.set_frame(Image::from_rgba8(buf));
+    }
+}
+
+fn end_watch(app: &AppWindow) {
+    let s = app.global::<UiState>();
+    s.set_watching(SharedString::new());
+    s.set_frame(Image::default());
+    set_fullscreen(app, false);
+}
+
+fn set_fullscreen(app: &AppWindow, on: bool) {
+    app.global::<UiState>().set_fullscreen(on);
+    app.window().set_fullscreen(on);
+}
+
+fn channel_model(channels: Vec<ChannelInfo>) -> ModelRc<ChannelItem> {
+    let items: Vec<ChannelItem> = channels
+        .into_iter()
+        .map(|c| {
+            let members: Vec<MemberItem> = c
+                .members
+                .into_iter()
+                .map(|m| MemberItem { id: m.id.into(), name: m.name.into(), live: m.live, me: m.me })
+                .collect();
+            ChannelItem { id: c.id.into(), name: c.name.into(), members: ModelRc::new(VecModel::from(members)) }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(items))
+}
+
+fn refresh_guild_name(s: &UiState) {
+    let id = s.get_selected_guild();
+    let name = s.get_guilds().iter().find(|g| g.id == id).map(|g| g.name).unwrap_or_default();
+    s.set_selected_guild_name(name);
+}
+
+fn initials(name: &str) -> String {
+    name.split_whitespace().filter_map(|w| w.chars().next()).take(2).flat_map(char::to_uppercase).collect()
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    let cmd = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    let cmd = std::process::Command::new("xdg-open").arg(url).spawn();
+    match cmd {
+        // Reap the child so it does not linger as a zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => eprintln!("could not open browser: {e}; open {url} manually"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, WindowAdapter};
+    use slint::{PhysicalSize, Rgb8Pixel};
+
+    use super::*;
+    use crate::backend::{GuildInfo, MemberInfo};
+    use crate::mock::{fit_16_9, test_pattern};
+
+    struct Offscreen(Rc<MinimalSoftwareWindow>);
+    impl Platform for Offscreen {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Renders the "watching" state offscreen: `cargo test -p fluxshare -- --ignored screenshot`.
+    #[test]
+    #[ignore]
+    fn screenshot() {
+        let (w, h) = (960u32, 600u32);
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        window.set_size(PhysicalSize::new(w, h));
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+
+        let app = AppWindow::new().unwrap();
+        let m = |id: &str, name: &str, live, me| MemberInfo { id: id.into(), name: name.into(), live, me };
+        let ch = |id: &str, name: &str, members| ChannelInfo { id: id.into(), name: name.into(), members };
+        apply(&app, BackendEvent::LoggedIn { user_name: "theo".into() });
+        apply(
+            &app,
+            BackendEvent::Guilds(
+                ["Rust Gamers", "Fluxer HQ", "Movie Night"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| GuildInfo { id: format!("g{i}"), name: n.to_string() })
+                    .collect(),
+            ),
+        );
+        apply(
+            &app,
+            BackendEvent::Channels {
+                guild_id: "g0".into(),
+                channels: vec![
+                    ch("c1", "General", vec![m("u1", "Alice", true, false), m("u2", "Bob", false, false), m("me", "theo", true, true)]),
+                    ch("c2", "Gaming", vec![m("u3", "Carol", true, false)]),
+                    ch("c3", "AFK", vec![]),
+                ],
+            },
+        );
+        apply(&app, BackendEvent::Joined { channel_id: "c1".into(), channel_name: "General".into() });
+        apply(&app, BackendEvent::ShareStarted { status: "1920×1080 · 30 fps".into() });
+        apply(&app, BackendEvent::WatchStarted { user_id: "u1".into(), name: "Alice".into() });
+        let (fw, fh) = fit_16_9((w - 64 - 240, h - 44));
+        let mut frame = SharedPixelBuffer::<Rgba8Pixel>::new(fw, fh);
+        test_pattern(frame.make_mut_bytes(), fw, fh, 40);
+        show_frame(&app, frame);
+        app.show().unwrap();
+
+        let mut buf = vec![Rgb8Pixel::default(); (w * h) as usize];
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, w as usize);
+        });
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/ui.png");
+        let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
+        enc.set_color(png::ColorType::Rgb);
+        let bytes: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        enc.write_header().unwrap().write_image_data(&bytes).unwrap();
+    }
+}

@@ -1,0 +1,319 @@
+//! Fake backend: canned guilds/channels/members, fake login and an animated test pattern.
+
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::backend::{AudioAppInfo, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink};
+
+const ME: &str = "me";
+
+pub struct MockBackend {
+    /// Log in, join the first channel and watch a streamer right away (for testing/screenshots).
+    demo: bool,
+}
+
+impl MockBackend {
+    pub fn new(demo: bool) -> Self {
+        Self { demo }
+    }
+}
+
+struct Channel {
+    id: &'static str,
+    name: &'static str,
+    members: Vec<MemberInfo>,
+}
+
+struct Guild {
+    id: &'static str,
+    name: &'static str,
+    channels: Vec<Channel>,
+}
+
+fn member(id: &str, name: &str, live: bool) -> MemberInfo {
+    MemberInfo { id: id.into(), name: name.into(), live, me: false }
+}
+
+fn world() -> Vec<Guild> {
+    vec![
+        Guild {
+            id: "g1",
+            name: "Rust Gamers",
+            channels: vec![
+                Channel { id: "c1", name: "General", members: vec![member("u1", "Alice", true), member("u2", "Bob", false)] },
+                Channel { id: "c2", name: "Gaming", members: vec![member("u3", "Carol", true)] },
+                Channel { id: "c3", name: "AFK", members: vec![] },
+            ],
+        },
+        Guild {
+            id: "g2",
+            name: "Fluxer HQ",
+            channels: vec![
+                Channel { id: "c4", name: "Lounge", members: vec![member("u4", "Dave", false), member("u5", "Erin", true)] },
+                Channel { id: "c5", name: "Meetings", members: vec![] },
+            ],
+        },
+        Guild { id: "g3", name: "Movie Night", channels: vec![Channel { id: "c6", name: "Theater", members: vec![] }] },
+    ]
+}
+
+struct State {
+    ui: UiSink,
+    guilds: Vec<Guild>,
+    user: String,
+    selected: String,
+    joined: Option<String>,
+    quality: Quality,
+    login_task: Option<JoinHandle<()>>,
+    watch_task: Option<JoinHandle<()>>,
+    view_size: watch::Sender<(u32, u32)>,
+}
+
+impl Backend for MockBackend {
+    async fn run(self, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiSink) {
+        let mut st = State {
+            ui,
+            guilds: world(),
+            user: String::new(),
+            selected: String::new(),
+            joined: None,
+            quality: Quality::P1080_30,
+            login_task: None,
+            watch_task: None,
+            view_size: watch::channel((1280, 720)).0,
+        };
+        if self.demo {
+            st.handle(UiCommand::PasswordLogin { email: "demo@example.com".into(), password: "x".into() });
+            st.handle(UiCommand::Join { guild_id: "g1".into(), channel_id: "c1".into() });
+            st.handle(UiCommand::Watch("u1".into()));
+        }
+        while let Some(cmd) = cmds.recv().await {
+            st.handle(cmd);
+        }
+    }
+}
+
+impl State {
+    fn handle(&mut self, cmd: UiCommand) {
+        match cmd {
+            UiCommand::BrowserLogin => {
+                // Real backend: open the URL; mock leaves it empty so no browser pops up.
+                self.ui.send(Ev::BrowserLoginCode { code: "FLX-4821".into(), url: String::new() });
+                let ui = self.ui.clone();
+                self.login_task = Some(tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    logged_in(&ui, "browser-user");
+                }));
+            }
+            UiCommand::CancelLogin => {
+                if let Some(t) = self.login_task.take() {
+                    t.abort();
+                }
+            }
+            UiCommand::PasswordLogin { email, password } => {
+                if password == "wrong" {
+                    self.ui.send(Ev::LoginError("Invalid email or password.".into()));
+                } else if email.contains("mfa") {
+                    self.user = email;
+                    self.ui.send(Ev::MfaRequired);
+                } else {
+                    self.user = email.split('@').next().unwrap_or("you").to_string();
+                    self.login();
+                }
+            }
+            UiCommand::Mfa { code } => {
+                let digits = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
+                if digits || code.len() == 9 && code.contains('-') {
+                    self.user = self.user.split('@').next().unwrap_or("you").to_string();
+                    self.login();
+                } else {
+                    self.ui.send(Ev::LoginError("Invalid code.".into()));
+                }
+            }
+            UiCommand::SelectGuild(id) => {
+                self.selected = id;
+                self.send_channels();
+            }
+            UiCommand::Join { guild_id, channel_id } => {
+                self.remove_me();
+                let me = MemberInfo { id: ME.into(), name: self.user.clone(), live: false, me: true };
+                let name = self.channel_mut(&channel_id).map(|c| {
+                    c.members.push(me);
+                    c.name.to_string()
+                });
+                let Some(channel_name) = name else {
+                    self.ui.send(Ev::Error("Unknown channel.".into()));
+                    return;
+                };
+                self.stop_watch();
+                self.selected = guild_id;
+                self.joined = Some(channel_id.clone());
+                self.ui.send(Ev::Joined { channel_id, channel_name });
+                self.send_channels();
+            }
+            UiCommand::Leave => {
+                self.stop_watch();
+                self.remove_me();
+                self.joined = None;
+                self.ui.send(Ev::Left);
+                self.send_channels();
+            }
+            UiCommand::ShareScreen => self.start_share(None),
+            UiCommand::ShareWindow => self.ui.send(Ev::AudioApps(vec![
+                AudioAppInfo { pid: 4242, name: "Firefox".into() },
+                AudioAppInfo { pid: 5151, name: "Spotify".into() },
+                AudioAppInfo { pid: 6060, name: "mpv".into() },
+            ])),
+            UiCommand::ShareWindowAudio(pid) => {
+                let app = match pid {
+                    Some(4242) => "Firefox",
+                    Some(5151) => "Spotify",
+                    Some(_) => "mpv",
+                    None => "no audio",
+                };
+                self.start_share(Some(app));
+            }
+            UiCommand::CancelShareWindow => {}
+            UiCommand::StopShare => {
+                self.set_me_live(false);
+                self.ui.send(Ev::ShareStopped);
+                self.send_channels();
+            }
+            UiCommand::Watch(user_id) => {
+                let name = self
+                    .guilds
+                    .iter()
+                    .flat_map(|g| &g.channels)
+                    .flat_map(|c| &c.members)
+                    .find(|m| m.id == user_id && m.live)
+                    .map(|m| m.name.clone());
+                let Some(name) = name else {
+                    self.ui.send(Ev::Error("That user is not streaming.".into()));
+                    return;
+                };
+                self.stop_watch();
+                self.ui.send(Ev::WatchStarted { user_id, name });
+                let mut sink = self.ui.frame_sink();
+                let mut size = self.view_size.subscribe();
+                self.watch_task = Some(tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(33));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut t = 0u32;
+                    loop {
+                        tick.tick().await;
+                        let (w, h) = fit_16_9(*size.borrow_and_update());
+                        sink.push(w, h, |px| test_pattern(px, w, h, t));
+                        t = t.wrapping_add(1);
+                    }
+                }));
+            }
+            UiCommand::StopWatch => self.stop_watch(),
+            UiCommand::SetVolume(v) => debug_assert!((0.0..=1.0).contains(&v)),
+            UiCommand::ViewSize { width, height } => {
+                self.view_size.send_replace((width, height));
+            }
+            UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::Logout => {
+                self.stop_watch();
+                self.remove_me();
+                self.joined = None;
+                self.selected.clear();
+                self.ui.send(Ev::LoggedOut);
+            }
+        }
+    }
+
+    fn login(&mut self) {
+        logged_in(&self.ui, &self.user);
+        self.selected = "g1".into();
+        self.send_channels();
+    }
+
+    fn start_share(&mut self, audio: Option<&str>) {
+        let (w, h, fps) = self.quality.params();
+        let mut status = format!("{w}×{h} · {fps} fps");
+        if let Some(a) = audio {
+            status += &format!(" · {a}");
+        }
+        self.set_me_live(true);
+        self.ui.send(Ev::ShareStarted { status });
+        self.send_channels();
+    }
+
+    fn stop_watch(&mut self) {
+        if let Some(t) = self.watch_task.take() {
+            t.abort();
+            self.ui.send(Ev::WatchEnded);
+        }
+    }
+
+    fn channel_mut(&mut self, id: &str) -> Option<&mut Channel> {
+        self.guilds.iter_mut().flat_map(|g| &mut g.channels).find(|c| c.id == id)
+    }
+
+    fn remove_me(&mut self) {
+        for c in self.guilds.iter_mut().flat_map(|g| &mut g.channels) {
+            c.members.retain(|m| !m.me);
+        }
+    }
+
+    fn set_me_live(&mut self, live: bool) {
+        for m in self.guilds.iter_mut().flat_map(|g| &mut g.channels).flat_map(|c| &mut c.members) {
+            if m.me {
+                m.live = live;
+            }
+        }
+    }
+
+    fn send_channels(&self) {
+        let Some(g) = self.guilds.iter().find(|g| g.id == self.selected) else { return };
+        let channels = g
+            .channels
+            .iter()
+            .map(|c| ChannelInfo { id: c.id.into(), name: c.name.into(), members: c.members.clone() })
+            .collect();
+        self.ui.send(Ev::Channels { guild_id: g.id.into(), channels });
+    }
+}
+
+fn logged_in(ui: &UiSink, user: &str) {
+    ui.send(Ev::LoggedIn { user_name: user.into() });
+    ui.send(Ev::Guilds(
+        world().into_iter().map(|g| GuildInfo { id: g.id.into(), name: g.name.into() }).collect(),
+    ));
+}
+
+/// Largest 16:9 size fitting in the view (what a real decoder would scale to).
+pub(crate) fn fit_16_9((w, h): (u32, u32)) -> (u32, u32) {
+    let (w, h) = (w.max(16), h.max(9));
+    if w * 9 > h * 16 { (h * 16 / 9, h) } else { (w, w * 9 / 16) }
+}
+
+/// Scrolling colour bars with a bouncing white square. One row is computed, then memcpy'd.
+pub(crate) fn test_pattern(px: &mut [u8], w: u32, h: u32, t: u32) {
+    const BARS: [[u8; 3]; 7] =
+        [[192, 192, 192], [192, 192, 0], [0, 192, 192], [0, 192, 0], [192, 0, 192], [192, 0, 0], [0, 0, 192]];
+    let (w, h) = (w as usize, h as usize);
+    let stride = w * 4;
+    let (first, rest) = px.split_at_mut(stride);
+    let bar_w = w.div_ceil(7).max(1);
+    let shift = (t as usize * 4) % w.max(1);
+    for (x, p) in first.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let c = BARS[((x + shift) % w / bar_w).min(6)];
+        p.copy_from_slice(&[c[0], c[1], c[2], 255]);
+    }
+    for row in rest.chunks_exact_mut(stride) {
+        row.copy_from_slice(first);
+    }
+    let side = (h / 6).max(1);
+    let bounce = |range: usize, speed: usize| {
+        let p = (t as usize * speed) % (2 * range.max(1));
+        if p < range { p } else { 2 * range - p }
+    };
+    let (sx, sy) = (bounce(w - side, 7), bounce(h - side, 5));
+    for y in sy..sy + side {
+        px[y * stride + sx * 4..y * stride + (sx + side) * 4].fill(255);
+    }
+}

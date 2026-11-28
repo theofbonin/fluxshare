@@ -1,0 +1,216 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { UiState, GuildItem, ChannelItem, MemberItem } from "state.slint";
+
+component GuildIcon inherits Rectangle {
+    in property <GuildItem> guild;
+    property <bool> selected: UiState.selected-guild == guild.id;
+    width: 44px;
+    height: 44px;
+    border-radius: selected ? 14px : 22px;
+    background: selected ? Theme.accent : ta.has-hover ? Theme.selected : Theme.surface;
+    Text {
+        text: guild.initials;
+        color: Theme.text;
+        font-weight: 600;
+    }
+    ta := TouchArea {
+        clicked => { UiState.select-guild(guild.id); }
+    }
+}
+
+export component GuildBar inherits Rectangle {
+    width: 64px;
+    background: Theme.bg;
+    ScrollView {
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+            alignment: start;
+            for g in UiState.guilds: GuildIcon { guild: g; }
+        }
+    }
+}
+
+component MemberRow inherits Rectangle {
+    in property <MemberItem> m;
+    property <bool> watchable: m.live && !m.me;
+    height: 24px;
+    border-radius: 4px;
+    background: UiState.watching == m.id ? Theme.selected : (watchable && ta.has-hover) ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 24px;
+        padding-right: 6px;
+        spacing: 6px;
+        Text {
+            text: m.name;
+            color: m.me ? Theme.text : Theme.muted;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if m.live: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 32px;
+                height: 15px;
+                border-radius: 3px;
+                background: Theme.live;
+                Text {
+                    text: "LIVE";
+                    font-size: 9px;
+                    font-weight: 700;
+                    color: white;
+                }
+            }
+        }
+    }
+    ta := TouchArea {
+        enabled: watchable;
+        mouse-cursor: watchable ? pointer : default;
+        clicked => { UiState.watch(m.id); }
+    }
+}
+
+component ChannelRow inherits VerticalLayout {
+    in property <ChannelItem> ch;
+    property <bool> current: UiState.current-channel == ch.id;
+    spacing: 1px;
+    Rectangle {
+        height: 30px;
+        border-radius: 4px;
+        background: current ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            Text {
+                text: ch.name;
+                color: current ? Theme.text : Theme.muted;
+                font-weight: current ? 600 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        ta := TouchArea {
+            clicked => {
+                if (!current) {
+                    UiState.join-channel(ch.id);
+                }
+            }
+        }
+    }
+    for m in ch.members: MemberRow { m: m; }
+}
+
+component VoicePanel inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        Text {
+            text: "Voice connected · " + UiState.current-channel-name;
+            color: Theme.ok;
+            font-size: 12px;
+            overflow: elide;
+        }
+        if !UiState.sharing: HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: "Share screen";
+                clicked => { UiState.share-screen(); }
+            }
+            Button {
+                text: "Share window";
+                clicked => { UiState.share-window(); }
+            }
+        }
+        if UiState.sharing: VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: "● Sharing · " + UiState.share-status;
+                color: Theme.live;
+                font-size: 12px;
+                overflow: elide;
+            }
+            Button {
+                text: "Stop sharing";
+                clicked => { UiState.stop-share(); }
+            }
+        }
+        Button {
+            text: "Leave";
+            clicked => { UiState.leave(); }
+        }
+    }
+}
+
+export component ChannelPanel inherits Rectangle {
+    width: 240px;
+    background: Theme.panel;
+    VerticalLayout {
+        Rectangle {
+            height: 44px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: UiState.selected-guild-name;
+                    color: Theme.text;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.bg;
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 2px;
+                alignment: start;
+                for c in UiState.channels: ChannelRow { ch: c; }
+            }
+        }
+        if UiState.error-text != "": Rectangle {
+            background: #3c2023;
+            HorizontalLayout {
+                padding: 8px;
+                Text {
+                    text: UiState.error-text;
+                    color: Theme.error;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+            TouchArea {
+                clicked => { UiState.error-text = ""; }
+            }
+        }
+        if UiState.current-channel != "": VoicePanel { }
+        Rectangle {
+            height: 48px;
+            background: #232428;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 6px;
+                Text {
+                    text: UiState.user-name;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Settings";
+                    clicked => { UiState.settings-open = !UiState.settings-open; }
+                }
+            }
+        }
+    }
+}
