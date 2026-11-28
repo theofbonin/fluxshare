@@ -1,2 +1,5 @@
 [build]
 jobs = 6
+
+[env]
+CXX = { value = "tools/clang/bin/clang++", relative = true }
