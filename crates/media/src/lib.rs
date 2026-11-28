@@ -1,1 +1,274 @@
-// media: see ARCHITECTURE.md
+//! LiveKit side of FluxShare: join a Fluxer voice room, publish a screen share, watch others.
+//! See ARCHITECTURE.md and docs/protocol-voice-screenshare.md.
+
+mod codec;
+mod playback;
+mod share;
+mod watch;
+mod yuv;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
+
+use anyhow::{Context, Result, bail};
+use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
+use livekit::e2ee::{E2eeOptions, EncryptionType};
+use livekit::prelude::*;
+use tokio::sync::mpsc;
+
+pub use share::{PixelFormat, ShareHandle, ShareOptions, VideoFrame};
+pub use watch::{WatchFrame, WatchHandle};
+
+/// libwebrtc (linked statically by this crate) ships weak `pw_*` stubs that override
+/// libpipewire's symbols in the final binary and crash until they are loaded. Call this once
+/// at startup, before anything in the process (e.g. the capture crate) uses PipeWire.
+/// Idempotent; no-op on other platforms.
+pub fn init_pipewire() {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            // bool webrtc::InitializePipeWire(): dlopens libpipewire-0.3.so.0 and fills the stubs.
+            #[link_name = "_ZN6webrtc18InitializePipeWireEv"]
+            fn webrtc_initialize_pipewire() -> bool;
+        }
+        // SAFETY: no arguments; the function guards itself with a function-local static.
+        if !unsafe { webrtc_initialize_pipewire() } {
+            tracing::warn!("libpipewire-0.3.so.0 could not be loaded");
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallEvent {
+    /// A remote participant published a screen share.
+    StreamStarted { identity: String },
+    /// A remote participant stopped its screen share (or left).
+    StreamEnded { identity: String },
+    /// The room connection is gone for good.
+    Disconnected(String),
+}
+
+/// One LiveKit room connection (one Fluxer voice connection).
+pub struct Call {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    room: Room,
+    share: tokio::sync::Mutex<Option<share::Published>>,
+    watchers: Mutex<HashMap<String, Arc<watch::Shared>>>,
+    negotiation: codec::Negotiation,
+}
+
+impl Call {
+    /// Connects to the LiveKit room from a VOICE_SERVER_UPDATE grant.
+    /// `e2ee_key` is used verbatim (raw UTF-8 bytes into PBKDF2, never base64-decoded).
+    pub async fn connect(
+        endpoint: &str,
+        token: &str,
+        e2ee_key: Option<String>,
+    ) -> Result<(Call, mpsc::Receiver<CallEvent>)> {
+        let mut opts = RoomOptions::default();
+        opts.auto_subscribe = false;
+        opts.adaptive_stream = false;
+        opts.dynacast = true;
+        opts.single_peer_connection = true; // SDK appends /rtc/v1, falls back to /rtc
+        if let Some(key) = e2ee_key {
+            let kp_opts = KeyProviderOptions {
+                ratchet_window_size: 0,
+                failure_tolerance: -1,
+                ..Default::default()
+            };
+            let key_provider = KeyProvider::with_shared_key(kp_opts, key.into_bytes());
+            // Legacy field on purpose: `encryption` would also encrypt the data channel,
+            // which official clients do not do.
+            #[allow(deprecated)]
+            {
+                opts.e2ee = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });
+            }
+        }
+
+        // JS normalises a trailing '/', the Rust SDK would produce "//rtc".
+        let url = endpoint.trim_end_matches('/');
+        let (room, room_events) =
+            Room::connect(url, token, opts).await.context("LiveKit connect failed")?;
+        if room.e2ee_manager().key_provider().is_some() {
+            room.e2ee_manager().set_enabled(true);
+        }
+
+        let inner = Arc::new(Inner {
+            room,
+            share: tokio::sync::Mutex::new(None),
+            watchers: Mutex::new(HashMap::new()),
+            negotiation: codec::Negotiation::new(),
+        });
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(event_loop(Arc::downgrade(&inner), room_events, tx));
+        Ok((Call { inner }, rx))
+    }
+
+    /// Our own LiveKit identity.
+    pub fn identity(&self) -> String {
+        self.inner.room.local_participant().identity().to_string()
+    }
+
+    /// Creates and publishes the screen-share track(s). Push frames through the returned handle.
+    pub async fn start_share(&self, opts: ShareOptions) -> Result<ShareHandle> {
+        let mut share = self.inner.share.lock().await;
+        if share.is_some() {
+            bail!("already sharing");
+        }
+        let (published, handle) = share::publish(&self.inner.room, opts).await?;
+        *share = Some(published);
+        Ok(handle)
+    }
+
+    /// Unpublishes the screen share. Handles keep working but frames go nowhere.
+    pub async fn stop_share(&self) {
+        if let Some(published) = self.inner.share.lock().await.take() {
+            published.unpublish(&self.inner.room).await;
+        }
+    }
+
+    /// Subscribes to `identity`'s screen share video and audio. Audio is played automatically.
+    /// Publications that appear later (re-publish) are picked up too. Drop the handle to stop.
+    pub async fn watch(&self, identity: &str) -> Result<WatchHandle> {
+        let participant = self
+            .inner
+            .room
+            .remote_participants()
+            .get(&ParticipantIdentity(identity.to_owned()))
+            .cloned()
+            .with_context(|| format!("participant {identity} is not in the room"))?;
+        let shared = watch::Shared::new();
+        {
+            let mut watchers = self.inner.watchers.lock().unwrap();
+            if watchers.contains_key(identity) {
+                bail!("already watching {identity}");
+            }
+            watchers.insert(identity.to_owned(), shared.clone());
+        }
+        for publication in participant.track_publications().into_values() {
+            watch::on_publication(&shared, &publication);
+        }
+        Ok(WatchHandle::new(shared, Arc::downgrade(&self.inner), identity.to_owned()))
+    }
+
+    /// Follows the channel-wide E2EE status. Disabled = plaintext both ways.
+    /// No-op when the call was joined without a key.
+    pub async fn set_e2ee(&self, enabled: bool) {
+        let manager = self.inner.room.e2ee_manager();
+        if manager.key_provider().is_none() {
+            tracing::warn!("set_e2ee({enabled}) ignored: joined without an e2ee key");
+            return;
+        }
+        manager.set_enabled(enabled);
+    }
+
+    /// Leaves the room.
+    pub async fn leave(self) {
+        self.stop_share().await;
+        if let Err(e) = self.inner.room.close().await {
+            tracing::debug!("room close: {e}");
+        }
+    }
+}
+
+fn is_screen_video(publication: &RemoteTrackPublication) -> bool {
+    publication.source() == TrackSource::Screenshare
+        && publication.kind() == TrackKind::Video
+        && !publication.name().contains(".candidate.")
+}
+
+fn is_screen_audio(publication: &RemoteTrackPublication) -> bool {
+    if publication.kind() != TrackKind::Audio {
+        return false;
+    }
+    let name = publication.name().to_ascii_lowercase();
+    publication.source() == TrackSource::ScreenshareAudio
+        || ["screenaudio", "screenshareaudio", "systemaudio"].contains(&name.as_str())
+}
+
+fn has_screen_share(participant: &RemoteParticipant) -> bool {
+    participant.track_publications().values().any(is_screen_video)
+}
+
+async fn event_loop(
+    inner: Weak<Inner>,
+    mut room_events: mpsc::UnboundedReceiver<RoomEvent>,
+    tx: mpsc::Sender<CallEvent>,
+) {
+    let mut streaming: HashSet<String> = HashSet::new();
+
+    // Initial state: announce our codecs and report streams already running.
+    if let Some(inner) = inner.upgrade() {
+        inner.negotiation.announce(&inner.room).await;
+        for (identity, participant) in inner.room.remote_participants() {
+            if has_screen_share(&participant) && streaming.insert(identity.to_string()) {
+                let _ = tx.send(CallEvent::StreamStarted { identity: identity.to_string() }).await;
+            }
+        }
+    }
+
+    while let Some(event) = room_events.recv().await {
+        let Some(inner) = inner.upgrade() else { break };
+        match event {
+            RoomEvent::ParticipantActive(_) | RoomEvent::Reconnected => {
+                inner.negotiation.announce(&inner.room).await;
+            }
+            RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. }
+                if topic.as_deref() == Some(codec::TOPIC) =>
+            {
+                inner.negotiation.on_message(&inner.room, participant.identity().as_str(), &payload).await;
+            }
+            RoomEvent::TrackPublished { publication, participant } => {
+                let identity = participant.identity().to_string();
+                if let Some(w) = inner.watchers.lock().unwrap().get(&identity) {
+                    watch::on_publication(w, &publication);
+                }
+                if is_screen_video(&publication) && streaming.insert(identity.clone()) {
+                    let _ = tx.send(CallEvent::StreamStarted { identity }).await;
+                }
+            }
+            RoomEvent::TrackUnpublished { participant, .. } => {
+                let identity = participant.identity().to_string();
+                if !has_screen_share(&participant) && streaming.remove(&identity) {
+                    let _ = tx.send(CallEvent::StreamEnded { identity }).await;
+                }
+            }
+            RoomEvent::TrackSubscribed { track, publication, participant } => {
+                let watcher = inner.watchers.lock().unwrap().get(participant.identity().as_str()).cloned();
+                match watcher {
+                    Some(w) if is_screen_video(&publication) || is_screen_audio(&publication) => {
+                        watch::on_track(&w, track)
+                    }
+                    // Not ours to watch (e.g. subscribed by an old watch): drop it.
+                    _ => publication.set_subscribed(false),
+                }
+            }
+            RoomEvent::TrackUnsubscribed { track, participant, .. } => {
+                if let Some(w) = inner.watchers.lock().unwrap().get(participant.identity().as_str()) {
+                    watch::on_track_gone(w, &track);
+                }
+            }
+            RoomEvent::ParticipantDisconnected(participant) => {
+                let identity = participant.identity().to_string();
+                inner.negotiation.forget(&identity);
+                if let Some(w) = inner.watchers.lock().unwrap().get(&identity) {
+                    w.close();
+                }
+                if streaming.remove(&identity) {
+                    let _ = tx.send(CallEvent::StreamEnded { identity }).await;
+                }
+            }
+            RoomEvent::Disconnected { reason } => {
+                for w in inner.watchers.lock().unwrap().values() {
+                    w.close();
+                }
+                let _ = tx.send(CallEvent::Disconnected(format!("{reason:?}"))).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+}

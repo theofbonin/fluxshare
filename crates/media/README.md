@@ -1,0 +1,75 @@
+# media
+
+LiveKit side of FluxShare (`livekit` 0.12.1, `native` + `rustls-tls-webpki-roots`).
+Spec: `docs/protocol-voice-screenshare.md`.
+
+## Build requirements (important)
+
+- **clang ≥ 21 for `webrtc-sys`.** The prebuilt libwebrtc uses Chromium's libc++; Debian 13's
+  clang 19 is rejected by `webrtc-sys`'s build script. Chromium's own clang (the exact
+  `CR_CLANG_REVISION`, ~70 MB) lives in `tools/clang/` (gitignored). Fetch it with:
+  ```sh
+  mkdir -p tools/clang && curl -sSL https://commondatastorage.googleapis.com/chromium-browser-clang/Linux_x64/clang-llvmorg-23-init-10931-g20b6ec66-11.tar.xz | tar xJ -C tools/clang
+  ```
+  Then build with `CXX=$PWD/tools/clang/bin/clang++` (absolute path; `cc` reruns the build
+  script whenever `CXX` changes). Best set it once in `.cargo/config.toml`:
+  `[env] CXX = { value = "tools/clang/bin/clang++", relative = true }`.
+- **No NVENC, on purpose.** NVENC builds fine (CUDA headers in `~/.local/cuda`, `CUDA_HOME`),
+  and H.264/NVENC publishing worked with E2EE in the loopback test. But with CUDA compiled in,
+  libwebrtc's NVDEC probe creates a CUDA context in every process: +150 MB RSS (sub 55 → 216 MB,
+  pub 92 → 273 MB), and an NVENC encode adds ~+90 MB more for ~5 points less CPU. So build
+  **without** `CUDA_HOME` and publish VP8 in software. (`LK_DISABLE_NVDEC=1` would avoid the
+  probe if NVENC is ever wanted.)
+
+## PipeWire symbol clash (app must call `media::init_pipewire()`)
+
+libwebrtc.a contains weak `pw_*` stubs (its dlopen shim for the portal capturer). In any binary
+that links this crate they replace libpipewire's real `pw_init`, `pw_stream_*`, … and segfault
+until loaded. `media::init_pipewire()` loads them (`webrtc::InitializePipeWire()`); after that,
+the pipewire crate works normally. **The app must call it at startup, before the capture crate
+touches PipeWire.** `media`'s own playback calls it too.
+
+## API (vs ARCHITECTURE.md)
+
+Same shape, with these refinements:
+- `Call::connect(&str, &str, Option<String>)`: trailing `/` is stripped from the endpoint;
+  E2EE uses the legacy `RoomOptions::e2ee` field (no data-channel encryption), shared key = raw
+  UTF-8 bytes, ratchet window 0, failure tolerance -1, PBKDF2 with the default salt.
+- `Call::identity()` added (our own LiveKit identity).
+- `Call::watch(&str)` fails if the participant is not in the room. It subscribes to the
+  screen-share video (not names containing `.candidate.`) and audio (source
+  `screen_share_audio` or names `screenaudio`/`screenshareaudio`/`systemaudio`), and to ones
+  published later. **Drop the `WatchHandle` to unsubscribe.**
+- `WatchHandle::next_frame()` is `async` and returns `Option<WatchFrame>` (`None` once the
+  participant left or the call ended). A `WatchFrame` holds I420 already scaled to the target
+  size; `write_rgba(dst, stride)` converts straight into the GUI's pixel buffer (RGBA byte
+  order). That avoids an extra RGBA copy, and frames the GUI never takes are never converted.
+- `WatchHandle::set_target_size(w, h)`: max size, aspect kept, never upscaled; 0x0 (the
+  default) = source size. `set_volume(f32)`: 1.0 = unchanged. `audio_level()` added (peak of the
+  last 10 ms, before volume; used by the test, handy for a "has audio" indicator).
+- `ShareOptions { width, height, fps, max_bitrate, with_audio }`: `Default` = 1280x720@30
+  (free tier). `max_bitrate: 0` = Fluxer's formula (720p30 3 Mbps, 1080p30 4.5 Mbps, cap 9 Mbps).
+  Frames larger than width x height are scaled down (aspect kept). Frames arriving faster than
+  `fps` are dropped before conversion.
+- `VideoFrame.format: PixelFormat::{Bgrx, Bgra}`.
+- Remote audio is **not** played via `PlatformAudio`: that opens the microphone and has no
+  per-stream volume. Each watched stream gets its own PipeWire playback stream (Linux only;
+  elsewhere audio is decoded but silent for now).
+- Codec negotiation (`fluxer.rtc.codec-negotiation.v1`): op 1 on connect, on participant
+  active and on reconnect, plus one reply per identity. Decode only VP8/H.264; encode only VP8.
+  Remote advertisements are otherwise ignored (we always publish VP8).
+- Not implemented (per the spec, optional): publication migration, stream previews, op 14.
+
+## Testing
+
+```sh
+tools/livekit-server --dev --bind 127.0.0.1 &
+cargo run -p media --example loopback                         # E2EE, both clients in one process
+cargo run -p media --example loopback -- --wrong-key          # must receive nothing decodable
+cargo run -p media --example loopback -- --wrong-key --disable-e2ee  # set_e2ee(false) → plaintext
+cargo run -p media --example loopback -- pub --secs 16 &  cargo run -p media --example loopback -- sub
+```
+Measured (debug build, 1920x1080 BGRx in, published at 720p30, watched at 960x540, E2EE on):
+about 30 fps received, every frame had the right size and colours, stereo audio arrived (L ≠ R),
+and `StreamEnded` fired. Wrong key: 0 frames and silence. VmRSS: publisher ~92 MB (16 MB of it
+is the test-pattern buffers), subscriber ~55 MB. CPU: ~25-30 % / ~13 % of one core.
