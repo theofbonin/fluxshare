@@ -1,0 +1,9 @@
+[package]
+name = "fluxer-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
