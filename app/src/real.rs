@@ -6,14 +6,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fluxer_api::{BrowserLogin, Event as GwEvent, GatewayHandle, Instance, LoginOutcome, Snapshot};
-use media::{Call, CallEvent, PixelFormat, ShareOptions, VideoFrame};
+use media::{Call, CallEvent, PixelFormat, ShareHandle, ShareOptions, VideoFrame};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::backend::{AudioAppInfo, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink};
+use crate::backend::{AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink};
 
 const INSTANCE: &str = "https://fluxer.com";
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Leaving the call on exit may take at most this long.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct RealBackend;
 
@@ -39,6 +41,26 @@ struct Voice {
     call: Option<Call>,
     /// Last E2EE state applied to a call joined with a key; `None` = joined without a key.
     e2ee: Option<bool>,
+}
+
+/// Audio sent with a window share.
+enum AudioSrc {
+    None,
+    /// Every app except FluxShare.
+    AllApps,
+    /// All processes named `name`; `others` = pids of the other listed apps.
+    App { name: String, pids: Vec<u32>, others: Vec<u32> },
+}
+
+impl AudioSrc {
+    fn app(apps: &[capture::AudioApp], name: &str) -> Self {
+        let (mine, others): (Vec<_>, Vec<_>) = apps.iter().partition(|a| a.name == name);
+        Self::App {
+            name: name.to_owned(),
+            pids: mine.iter().map(|a| a.pid).collect(),
+            others: others.iter().map(|a| a.pid).collect(),
+        }
+    }
 }
 
 struct Share {
@@ -73,6 +95,9 @@ struct State {
     picking: Option<u64>,
     /// Window picked, waiting for the audio-app answer.
     pending_window: Option<capture::Capture>,
+    /// Apps offered in the audio picker (one row per name, these are all their processes).
+    audio_apps: Vec<capture::AudioApp>,
+    manual_window_audio: bool,
     share: Option<Share>,
     watching: Option<Watching>,
     view_size: (u32, u32),
@@ -105,6 +130,8 @@ impl Backend for RealBackend {
             quality: Quality::P1080_30,
             picking: None,
             pending_window: None,
+            audio_apps: Vec::new(),
+            manual_window_audio: manual_window_audio(),
             share: None,
             watching: None,
             view_size: (0, 0),
@@ -114,8 +141,8 @@ impl Backend for RealBackend {
         loop {
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
+                    Some(UiCommand::Quit) | None => break,
                     Some(c) => st.handle(c).await,
-                    None => break,
                 },
                 ev = recv_opt(&mut st.gw_rx) => match ev {
                     Some(e) => st.on_gateway(e).await,
@@ -128,7 +155,9 @@ impl Backend for RealBackend {
                 Some(i) = int_rx.recv() => st.on_internal(i).await,
             }
         }
-        st.leave_voice().await;
+        if tokio::time::timeout(QUIT_TIMEOUT, st.quit()).await.is_err() {
+            tracing::warn!("leaving the call on exit timed out");
+        }
     }
 }
 
@@ -209,9 +238,17 @@ impl State {
             }
             UiCommand::ShareScreen => self.pick(capture::SourceKind::Screen),
             UiCommand::ShareWindow => self.pick(capture::SourceKind::Window),
-            UiCommand::ShareWindowAudio(pid) => {
+            UiCommand::ShareWindowAudio(choice) => {
                 if let Some(cap) = self.pending_window.take() {
-                    self.start_share(cap, pid).await;
+                    let src = match choice {
+                        AudioChoice::None => AudioSrc::None,
+                        AudioChoice::AllApps => AudioSrc::AllApps,
+                        AudioChoice::App(pid) => match self.audio_apps.iter().find(|a| a.pid == pid) {
+                            Some(a) => AudioSrc::app(&self.audio_apps, &a.name.clone()),
+                            None => AudioSrc::None,
+                        },
+                    };
+                    self.start_share(cap, src).await;
                 }
             }
             UiCommand::CancelShareWindow => self.pending_window = None,
@@ -231,6 +268,11 @@ impl State {
                 }
             }
             UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::SetManualWindowAudio(on) => {
+                self.manual_window_audio = on;
+                save_manual_window_audio(on);
+            }
+            UiCommand::Quit => {} // handled by the run loop
             UiCommand::Logout => {
                 self.cancel_login();
                 self.leave_voice().await;
@@ -497,6 +539,36 @@ impl State {
         }
     }
 
+    /// On exit: stop sharing, leave voice on the gateway (flushed), leave the LiveKit room and
+    /// close the gateway gracefully. The caller bounds it with [`QUIT_TIMEOUT`].
+    async fn quit(&mut self) {
+        self.cancel_login();
+        self.share = None; // stops capture + audio; leaving the room unpublishes
+        if let Some(w) = self.watching.take() {
+            w.task.abort();
+        }
+        self.pending_window = None;
+        self.call_rx = None;
+        let call = self.voice.take().and_then(|v| v.call);
+        let gw = self.gw.take();
+        // Leave before shutdown: commands are written in order, then the socket is closed.
+        if let Some(gw) = &gw {
+            gw.leave_voice();
+        }
+        tokio::join!(
+            async {
+                if let Some(gw) = gw {
+                    gw.shutdown().await;
+                }
+            },
+            async {
+                if let Some(call) = call {
+                    call.leave().await;
+                }
+            },
+        );
+    }
+
     // ---- call ----
 
     async fn on_call(&mut self, ev: CallEvent) {
@@ -574,23 +646,33 @@ impl State {
                         return;
                     }
                 };
-                save_restore_token(kind, cap.restore_token());
                 match kind {
-                    capture::SourceKind::Screen => self.start_share(cap, None).await,
+                    capture::SourceKind::Screen => {
+                        save_restore_token(kind, cap.restore_token());
+                        self.start_share(cap, AudioSrc::None).await;
+                    }
+                    capture::SourceKind::Window if !self.manual_window_audio => {
+                        // One app playing: just that app. Otherwise: everything except us.
+                        let apps = audio_apps(capture::playing_audio_apps).await;
+                        let mut names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+                        names.sort_unstable();
+                        names.dedup();
+                        let src = match names[..] {
+                            [one] => AudioSrc::app(&apps, one),
+                            _ => AudioSrc::AllApps,
+                        };
+                        self.start_share(cap, src).await;
+                    }
                     capture::SourceKind::Window => {
                         self.pending_window = Some(cap);
-                        let apps = tokio::task::spawn_blocking(capture::list_audio_apps).await;
-                        let apps = match apps {
-                            Ok(Ok(a)) => a,
-                            Ok(Err(e)) => {
-                                tracing::warn!("list_audio_apps: {e:#}");
-                                vec![]
+                        self.audio_apps = audio_apps(capture::list_audio_apps).await;
+                        let mut rows: Vec<AudioAppInfo> = Vec::new();
+                        for a in &self.audio_apps {
+                            if !rows.iter().any(|r| r.name == a.name) {
+                                rows.push(AudioAppInfo { pid: a.pid, name: a.name.clone() });
                             }
-                            Err(_) => vec![],
-                        };
-                        self.ui.send(Ev::AudioApps(
-                            apps.into_iter().map(|a| AudioAppInfo { pid: a.pid, name: a.name }).collect(),
-                        ));
+                        }
+                        self.ui.send(Ev::AudioApps(rows));
                     }
                 }
             }
@@ -620,13 +702,15 @@ impl State {
         let epoch = self.next_epoch();
         self.picking = Some(epoch);
         let tx = self.tx.clone();
+        // Window shares always show the system picker; only screens reuse the last choice.
+        let token = if kind == capture::SourceKind::Screen { load_restore_token(kind) } else { None };
         tokio::spawn(async move {
-            let res = capture::pick(kind, load_restore_token(kind)).await;
+            let res = capture::pick(kind, token).await;
             let _ = tx.send(Internal::Picked(epoch, kind, res));
         });
     }
 
-    async fn start_share(&mut self, cap: capture::Capture, audio_pid: Option<u32>) {
+    async fn start_share(&mut self, cap: capture::Capture, audio_src: AudioSrc) {
         let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) else { return };
         let (width, height, fps) = self.quality.params();
         let max_bitrate = match self.quality {
@@ -634,7 +718,7 @@ impl State {
             Quality::P1080_30 => 4_500_000,
             Quality::P1080_60 => 6_000_000,
         };
-        let opts = ShareOptions { width, height, fps, max_bitrate, with_audio: audio_pid.is_some() };
+        let opts = ShareOptions { width, height, fps, max_bitrate, with_audio: !matches!(audio_src, AudioSrc::None) };
         let handle = match call.start_share(opts).await {
             Ok(h) => h,
             Err(e) => return self.ui.send(Ev::Error(format!("Could not publish the stream: {e:#}"))),
@@ -648,21 +732,15 @@ impl State {
             call.stop_share().await;
             return self.ui.send(Ev::Error(format!("Capture failed: {e:#}")));
         }
-        let mut has_audio = false;
-        let audio = audio_pid.and_then(|pid| {
-            let h = handle.clone();
-            // push_audio re-chunks to 10 ms itself.
-            match capture::capture_app_audio(pid, move |pcm| h.push_audio(pcm)) {
-                Ok(a) => {
-                    has_audio = true;
-                    Some(a)
-                }
-                Err(e) => {
-                    self.ui.send(Ev::Error(format!("App audio capture failed: {e:#}")));
-                    None
-                }
+        let audio = match start_audio(&audio_src, handle.clone()) {
+            Some(Ok(a)) => Some(a),
+            Some(Err(e)) => {
+                self.ui.send(Ev::Error(format!("App audio capture failed: {e:#}")));
+                None
             }
-        });
+            None => None,
+        };
+        let has_audio = audio.is_some();
         if let Some(gw) = &self.gw {
             gw.set_streaming(true);
         }
@@ -681,8 +759,10 @@ impl State {
         self.share = Some(Share { epoch, _stop: stop });
 
         let mut status = format!("{width}×{height} · {fps} fps");
-        if has_audio {
-            status += " · app audio";
+        match (has_audio, &audio_src) {
+            (true, AudioSrc::App { name, .. }) => status += &format!(" · Audio: {name}"),
+            (true, _) => status += " · Audio: all apps",
+            (false, _) => {}
         }
         self.ui.send(Ev::ShareStarted { status });
     }
@@ -799,6 +879,36 @@ impl State {
     }
 }
 
+/// Audio apps from `list`, without FluxShare itself.
+async fn audio_apps(list: fn() -> anyhow::Result<Vec<capture::AudioApp>>) -> Vec<capture::AudioApp> {
+    let me = std::process::id();
+    match tokio::task::spawn_blocking(list).await {
+        Ok(Ok(apps)) => apps.into_iter().filter(|a| a.pid != me).collect(),
+        Ok(Err(e)) => {
+            tracing::warn!("listing audio apps: {e:#}");
+            vec![]
+        }
+        Err(_) => vec![],
+    }
+}
+
+/// Starts the audio capture for `src` feeding `share`; `None` for no audio.
+fn start_audio(src: &AudioSrc, share: ShareHandle) -> Option<anyhow::Result<capture::AudioCapture>> {
+    // push_audio re-chunks to 10 ms itself.
+    let push = move |pcm: &[i16]| share.push_audio(pcm);
+    let me = std::process::id();
+    Some(match src {
+        AudioSrc::None => return None,
+        AudioSrc::App { pids, .. } if pids.len() == 1 => capture::capture_app_audio(pids[0], push),
+        // Several processes with that name (e.g. one per sound): everything but the other apps.
+        AudioSrc::App { others, .. } => {
+            let exclude: Vec<u32> = others.iter().copied().chain([me]).collect();
+            capture::capture_all_audio_except(&exclude, push)
+        }
+        AudioSrc::AllApps => capture::capture_all_audio_except(&[me], push),
+    })
+}
+
 fn user_name(u: &fluxer_api::User) -> String {
     if u.display_name.is_empty() { u.username.clone() } else { u.display_name.clone() }
 }
@@ -814,16 +924,38 @@ fn api_message(e: &anyhow::Error) -> String {
 
 // ---- portal restore tokens: ~/.config/fluxshare/restore-{screen,window} ----
 
-fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
+fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("fluxshare"))
+}
+
+fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
     let name = match kind {
         capture::SourceKind::Screen => "restore-screen",
         capture::SourceKind::Window => "restore-window",
     };
-    Some(base.join("fluxshare").join(name))
+    Some(config_dir()?.join(name))
+}
+
+// ---- settings: ~/.config/fluxshare/settings ----
+
+const MANUAL_WINDOW_AUDIO: &str = "manual_window_audio=true";
+
+/// "Choose window audio manually" setting (default: off, audio is picked automatically).
+pub fn manual_window_audio() -> bool {
+    let Some(path) = config_dir().map(|d| d.join("settings")) else { return false };
+    std::fs::read_to_string(path).is_ok_and(|s| s.lines().any(|l| l.trim() == MANUAL_WINDOW_AUDIO))
+}
+
+fn save_manual_window_audio(on: bool) {
+    let Some(dir) = config_dir() else { return };
+    let text = if on { MANUAL_WINDOW_AUDIO } else { "manual_window_audio=false" };
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join("settings"), format!("{text}\n"))) {
+        tracing::warn!("saving settings: {e}");
+    }
 }
 
 fn load_restore_token(kind: capture::SourceKind) -> Option<String> {

@@ -53,6 +53,7 @@ enum Cmd {
     Leave,
     Streaming(bool),
     Viewing(Vec<String>),
+    Shutdown,
 }
 
 /// Cheap to clone. Dropping every handle closes the gateway (and ends voice).
@@ -80,6 +81,15 @@ impl GatewayHandle {
     /// Sets `viewer_stream_keys` (keys of streams we are watching, see `VoiceMember::stream_key`).
     pub fn set_viewing(&self, stream_keys: Vec<String>) {
         let _ = self.cmd.send(Cmd::Viewing(stream_keys));
+    }
+
+    /// Closes the websocket gracefully after every command sent before it (e.g. `leave_voice`)
+    /// has been written, and waits until the connection task has ended. Bound it with a timeout:
+    /// while reconnecting, commands wait for the next session.
+    pub async fn shutdown(self) {
+        if self.cmd.send(Cmd::Shutdown).is_ok() {
+            self.cmd.closed().await;
+        }
     }
 
     pub fn state(&self) -> Snapshot {
@@ -241,11 +251,13 @@ impl Conn {
                     send(&mut ws, json!({"op": 1, "d": self.seq})).await?;
                 }
                 cmd = self.cmd_rx.recv(), if authed => {
-                    let Some(cmd) = cmd else {
-                        close(&mut ws, 1000).await;
-                        return Ok(Exit::Shutdown);
-                    };
-                    self.command(&mut ws, cmd).await?;
+                    match cmd {
+                        None | Some(Cmd::Shutdown) => {
+                            close_gracefully(&mut ws).await;
+                            return Ok(Exit::Shutdown);
+                        }
+                        Some(cmd) => self.command(&mut ws, cmd).await?,
+                    }
                 }
                 msg = ws.next() => {
                     let text = match msg {
@@ -451,6 +463,7 @@ impl Conn {
             }
             Cmd::Streaming(on) => self.update_voice(ws, |v| v.self_stream = on).await?,
             Cmd::Viewing(keys) => self.update_voice(ws, |v| v.viewing = keys).await?,
+            Cmd::Shutdown => {} // handled by the connection loop
         }
         Ok(())
     }
@@ -509,6 +522,20 @@ async fn close(ws: &mut Ws, code: u16) {
     let _ = ws.send(Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: "".into() }))).await;
 }
 
+/// Sends a normal close and waits (briefly) for the server's close reply, so everything sent
+/// before has been received.
+async fn close_gracefully(ws: &mut Ws) {
+    close(ws, 1000).await;
+    let _ = timeout(Duration::from_secs(1), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if m.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 async fn next_json(ws: &mut Ws) -> Result<Option<Value>> {
     while let Some(msg) = ws.next().await {
         match msg? {
@@ -556,6 +583,53 @@ mod tests {
         assert_eq!(leave["d"]["channel_id"], Value::Null);
         assert_eq!(leave["d"]["connection_id"], "k");
         assert!(leave_op(&voice(None))["d"].get("connection_id").is_none());
+    }
+
+    /// Leave is written before the close frame, and shutdown returns once the socket is closed.
+    #[tokio::test]
+    async fn leave_then_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let text = |v: Value| Message::Text(v.to_string().into());
+            ws.send(text(json!({"op": 10, "d": {"heartbeat_interval": 45000}}))).await.unwrap();
+            let mut log = vec![];
+            while let Some(Ok(m)) = ws.next().await {
+                match m {
+                    Message::Text(t) => {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        if v["op"] == 2 {
+                            let ready = json!({"session_id": "s", "user": {"id": "u", "username": "me"}});
+                            ws.send(text(json!({"op": 0, "s": 1, "t": "READY", "d": ready}))).await.unwrap();
+                        }
+                        log.push(format!("{}:{}", v["op"], v["d"]["channel_id"]));
+                    }
+                    Message::Close(_) => {
+                        log.push("close".into());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            log
+        });
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        let inst = Instance {
+            api: url("http://127.0.0.1/"),
+            gateway: url(&format!("ws://{addr}/")),
+            webapp: url("http://127.0.0.1/"),
+            captcha: false,
+            voice_enabled: true,
+            http: reqwest::Client::new(),
+        };
+        let (gw, _rx) = Gateway::connect(&inst, "t").await.unwrap();
+        gw.join_voice("g", "c");
+        gw.leave_voice();
+        timeout(Duration::from_secs(3), gw.shutdown()).await.expect("shutdown hangs");
+        let log = server.await.unwrap();
+        assert_eq!(log, ["2:null", "14:null", "4:\"c\"", "4:null", "close"]);
     }
 
     #[test]

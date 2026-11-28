@@ -49,8 +49,8 @@ pub enum UiCommand {
     ShareScreen,
     /// Backend picks the window (portal), then answers with [`BackendEvent::AudioApps`].
     ShareWindow,
-    /// Answer to the audio question: `None` = no audio. Starts the window share.
-    ShareWindowAudio(Option<u32>),
+    /// Answer to the audio question. Starts the window share.
+    ShareWindowAudio(AudioChoice),
     /// Audio question dismissed: abort the window share.
     CancelShareWindow,
     StopShare,
@@ -61,7 +61,20 @@ pub enum UiCommand {
     /// Physical pixel size of the video view; scale decoded frames to fit inside it.
     ViewSize { width: u32, height: u32 },
     SetQuality(Quality),
+    /// Window shares: ask which app's audio to include instead of choosing automatically.
+    SetManualWindowAudio(bool),
     Logout,
+    /// Window closed or quit signal: leave voice, disconnect, then stop the backend.
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioChoice {
+    None,
+    /// Every app except FluxShare.
+    AllApps,
+    /// An app from [`BackendEvent::AudioApps`] (all processes with that app's name).
+    App(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -117,16 +130,56 @@ pub trait Backend: Send + 'static {
     fn run(self, cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiSink) -> impl Future<Output = ()> + Send;
 }
 
-/// Starts `backend` on its own thread with a small multi-thread tokio runtime.
-pub fn spawn<B: Backend>(backend: B, cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiSink) -> anyhow::Result<()> {
+/// Starts `backend` on its own thread with a small multi-thread tokio runtime. Ctrl+C, SIGTERM
+/// and SIGHUP send [`UiCommand::Quit`] through `quit`. When the backend has finished, the UI event
+/// loop is stopped and the returned receiver gets a message.
+pub fn spawn<B: Backend>(
+    backend: B,
+    cmds: mpsc::UnboundedReceiver<UiCommand>,
+    quit: mpsc::UnboundedSender<UiCommand>,
+    ui: UiSink,
+) -> anyhow::Result<std::sync::mpsc::Receiver<()>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    std::thread::Builder::new()
-        .name("backend".into())
-        .spawn(move || rt.block_on(backend.run(cmds, ui)))?;
-    Ok(())
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("backend".into()).spawn(move || {
+        rt.block_on(async move {
+            tokio::spawn(async move {
+                quit_signal().await;
+                let _ = quit.send(UiCommand::Quit);
+            });
+            backend.run(cmds, ui).await;
+        });
+        // Quit by signal: close the window too (no-op when the window was closed already).
+        let _ = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        });
+        let _ = done_tx.send(());
+    })?;
+    Ok(done_rx)
+}
+
+async fn quit_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut int), Ok(mut term), Ok(mut hup)) =
+            (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup()))
+        else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = int.recv() => {}
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[derive(Clone)]

@@ -1,4 +1,4 @@
-import { Button, Slider } from "std-widgets.slint";
+import { Button, CheckBox, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiState } from "state.slint";
 
@@ -52,6 +52,10 @@ component AudioPicker inherits Card {
             clicked => { UiState.pick-audio(a.pid); }
         }
         PickRow {
+            text: "All apps";
+            clicked => { UiState.pick-audio(-2); }
+        }
+        PickRow {
             text: "No audio";
             clicked => { UiState.pick-audio(-1); }
         }
@@ -87,6 +91,11 @@ component SettingsView inherits Card {
                     UiState.set-quality(i);
                 }
             }
+        }
+        CheckBox {
+            text: "Choose window audio manually";
+            checked <=> UiState.manual-window-audio;
+            toggled => { UiState.set-manual-window-audio(self.checked); }
         }
         Text {
             text: "Signed in as " + UiState.user-name;

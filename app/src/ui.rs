@@ -6,7 +6,7 @@ use std::rc::Rc;
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::backend::{BackendEvent, ChannelInfo, Quality, UiCommand};
+use crate::backend::{AudioChoice, BackendEvent, ChannelInfo, Quality, UiCommand};
 
 slint::include_modules!();
 
@@ -62,7 +62,11 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     on!(on_share_window, (), |app, s| Some(UiCommand::ShareWindow));
     on!(on_pick_audio, (pid), |app, s| {
         s.set_picking_audio(false);
-        Some(UiCommand::ShareWindowAudio(u32::try_from(pid).ok()))
+        let choice = match pid {
+            -2 => AudioChoice::AllApps,
+            p => u32::try_from(p).map_or(AudioChoice::None, AudioChoice::App),
+        };
+        Some(UiCommand::ShareWindowAudio(choice))
     });
     on!(on_cancel_audio_pick, (), |app, s| {
         s.set_picking_audio(false);
@@ -82,6 +86,7 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         None
     });
     on!(on_set_quality, (i), |app, s| Some(UiCommand::SetQuality(Quality::from_index(i))));
+    on!(on_set_manual_window_audio, (on), |app, s| Some(UiCommand::SetManualWindowAudio(on)));
     on!(on_logout, (), |app, s| Some(UiCommand::Logout));
 
     // Deduplicate view-size reports (layout can fire width and height changes separately).

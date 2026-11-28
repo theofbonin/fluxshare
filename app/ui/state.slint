@@ -39,6 +39,7 @@ export global UiState {
     // settings
     in-out property <bool> settings-open;
     in-out property <int> quality: 1;              // 0 = 720p30, 1 = 1080p30, 2 = 1080p60
+    in-out property <bool> manual-window-audio;
 
     callback browser-login();
     callback cancel-login();
@@ -49,7 +50,7 @@ export global UiState {
     callback leave();
     callback share-screen();
     callback share-window();
-    callback pick-audio(int);                      // pid, -1 = no audio
+    callback pick-audio(int);                      // pid, -1 = no audio, -2 = all apps
     callback cancel-audio-pick();
     callback stop-share();
     callback watch(string);
@@ -58,5 +59,6 @@ export global UiState {
     callback toggle-fullscreen();
     callback view-resized(float, float);           // physical pixels
     callback set-quality(int);
+    callback set-manual-window-audio(bool);
     callback logout();
 }

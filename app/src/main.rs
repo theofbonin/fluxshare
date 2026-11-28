@@ -17,14 +17,15 @@ fn main() -> anyhow::Result<()> {
 
     let app = ui::AppWindow::new()?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    ui::install(&app, tx);
+    ui::install(&app, tx.clone());
+    app.global::<ui::UiState>().set_manual_window_audio(real::manual_window_audio());
     let sink = backend::UiSink::new(app.as_weak());
 
-    if has("--mock") || demo {
-        backend::spawn(mock::MockBackend::new(demo), rx, sink)?;
+    let done = if has("--mock") || demo {
+        backend::spawn(mock::MockBackend::new(demo), rx, tx.clone(), sink)?
     } else {
-        backend::spawn(real::RealBackend, rx, sink)?;
-    }
+        backend::spawn(real::RealBackend, rx, tx.clone(), sink)?
+    };
 
     // Slint's software renderer breaks when the window moves to a monitor with a different scale
     // (known upstream bug). Pin the scale once the window has its initial one; later monitor
@@ -41,5 +42,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     app.run()?;
+    // Window closed (or quit signal): let the backend leave the call. It bounds this itself
+    // (~2 s); never hang on exit.
+    let _ = tx.send(backend::UiCommand::Quit);
+    let _ = done.recv_timeout(std::time::Duration::from_millis(3000));
     Ok(())
 }

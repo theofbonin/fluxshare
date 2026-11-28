@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::backend::{AudioAppInfo, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink};
+use crate::backend::{AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink};
 
 const ME: &str = "me";
 
@@ -66,6 +66,7 @@ struct State {
     selected: String,
     joined: Option<String>,
     quality: Quality,
+    manual_window_audio: bool,
     login_task: Option<JoinHandle<()>>,
     watch_task: Option<JoinHandle<()>>,
     view_size: watch::Sender<(u32, u32)>,
@@ -80,6 +81,7 @@ impl Backend for MockBackend {
             selected: String::new(),
             joined: None,
             quality: Quality::P1080_30,
+            manual_window_audio: crate::real::manual_window_audio(),
             login_task: None,
             watch_task: None,
             view_size: watch::channel((1280, 720)).0,
@@ -90,6 +92,9 @@ impl Backend for MockBackend {
             st.handle(UiCommand::Watch("u1".into()));
         }
         while let Some(cmd) = cmds.recv().await {
+            if matches!(cmd, UiCommand::Quit) {
+                break;
+            }
             st.handle(cmd);
         }
     }
@@ -161,19 +166,21 @@ impl State {
                 self.send_channels();
             }
             UiCommand::ShareScreen => self.start_share(None),
+            UiCommand::ShareWindow if !self.manual_window_audio => self.start_share(Some("Firefox")),
             UiCommand::ShareWindow => self.ui.send(Ev::AudioApps(vec![
                 AudioAppInfo { pid: 4242, name: "Firefox".into() },
                 AudioAppInfo { pid: 5151, name: "Spotify".into() },
                 AudioAppInfo { pid: 6060, name: "mpv".into() },
             ])),
-            UiCommand::ShareWindowAudio(pid) => {
-                let app = match pid {
-                    Some(4242) => "Firefox",
-                    Some(5151) => "Spotify",
-                    Some(_) => "mpv",
-                    None => "no audio",
+            UiCommand::ShareWindowAudio(choice) => {
+                let app = match choice {
+                    AudioChoice::App(4242) => Some("Firefox"),
+                    AudioChoice::App(5151) => Some("Spotify"),
+                    AudioChoice::App(_) => Some("mpv"),
+                    AudioChoice::AllApps => Some("all apps"),
+                    AudioChoice::None => None,
                 };
-                self.start_share(Some(app));
+                self.start_share(app);
             }
             UiCommand::CancelShareWindow => {}
             UiCommand::StopShare => {
@@ -215,6 +222,8 @@ impl State {
                 self.view_size.send_replace((width, height));
             }
             UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::SetManualWindowAudio(on) => self.manual_window_audio = on,
+            UiCommand::Quit => {}
             UiCommand::Logout => {
                 self.stop_watch();
                 self.remove_me();
@@ -235,7 +244,7 @@ impl State {
         let (w, h, fps) = self.quality.params();
         let mut status = format!("{w}×{h} · {fps} fps");
         if let Some(a) = audio {
-            status += &format!(" · {a}");
+            status += &format!(" · Audio: {a}");
         }
         self.set_me_live(true);
         self.ui.send(Ev::ShareStarted { status });
