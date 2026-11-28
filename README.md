@@ -4,7 +4,18 @@ A minimal, low-memory native client for [Fluxer](https://fluxer.com) focused on 
 log in, pick a server and voice channel, share your screen or a window (with one app's audio),
 and watch other people's streams. Rust + Slint (software renderer) + LiveKit. ~30 MB RSS idle.
 
-## Build
+## Install
+
+Download from [Releases](https://github.com/theofbonin/fluxshare/releases/latest):
+
+| System | File | Install |
+|---|---|---|
+| Windows 10/11 | `fluxshare-*-windows-x64.exe` | Just run it (unsigned: *More info → Run anyway*) |
+| Any Linux | `fluxshare-*-x86_64.flatpak` | `flatpak install --user fluxshare-*.flatpak` (needs Flathub for the runtime) |
+| Debian 13 / Ubuntu 24.04+ | `fluxshare-*-amd64.deb` | `sudo apt install ./fluxshare-*.deb` |
+| Other Linux | `fluxshare-*-linux-x64.tar.gz` | Unpack, run `./fluxshare` (needs glibc ≥ 2.39, PipeWire) |
+
+## Build (Linux)
 
 Debian 13 packages:
 
@@ -86,6 +97,12 @@ Release builds have no console window. Login token and settings live in `%APPDAT
 `cargo check --target x86_64-pc-windows-msvc -p capture` works with just
 `rustup target add x86_64-pc-windows-msvc`. For `media`/the app (C/C++ build scripts), use
 [cargo-xwin](https://github.com/rust-cross/cargo-xwin): `cargo xwin build --target x86_64-pc-windows-msvc -p fluxshare`.
+
+## Releasing
+
+`packaging/build-release.sh` builds everything into `dist/` (Linux binary → tar.gz, .deb, Flatpak
+bundle; Windows .exe via `cargo xwin`), then upload with
+`gh release create vX.Y.Z dist/*`.
 
 ## Known limitations
 

@@ -1,3 +1,4 @@
 target/
 /tools/livekit-server
 /tools/clang/
+/dist/
