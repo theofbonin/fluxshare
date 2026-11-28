@@ -1,0 +1,845 @@
+//! Real backend: fluxer-api (login, gateway), media (LiveKit call, share, watch) and capture
+//! (portal screencast, per-app audio). Long operations run in tasks that report back through
+//! [`Internal`] so the command loop never blocks on the user or the network for long.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use fluxer_api::{BrowserLogin, Event as GwEvent, GatewayHandle, Instance, LoginOutcome, Snapshot};
+use media::{Call, CallEvent, PixelFormat, ShareOptions, VideoFrame};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::backend::{AudioAppInfo, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink};
+
+const INSTANCE: &str = "https://fluxer.com";
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct RealBackend;
+
+/// Results of spawned tasks, tagged with the generation they belong to (stale ones are dropped).
+enum Internal {
+    Token(String),
+    Mfa(String),
+    LoginFailed(String),
+    CallConnected(u64, anyhow::Result<(Call, mpsc::Receiver<CallEvent>)>),
+    JoinTimeout(u64),
+    Picked(u64, capture::SourceKind, anyhow::Result<capture::Capture>),
+    CaptureEnded(u64),
+    WatchEnded(u64),
+}
+
+struct Voice {
+    guild_id: String,
+    channel_id: String,
+    channel_name: String,
+    epoch: u64,
+    /// Our connection id (from the voice grant).
+    conn: Option<String>,
+    call: Option<Call>,
+    /// Last E2EE state applied to a call joined with a key; `None` = joined without a key.
+    e2ee: Option<bool>,
+}
+
+struct Share {
+    epoch: u64,
+    /// Dropping it stops the capture task (which owns the capture and app-audio streams).
+    _stop: oneshot::Sender<()>,
+}
+
+struct Watching {
+    epoch: u64,
+    task: JoinHandle<()>,
+    identity: String,
+    size: watch::Sender<(u32, u32)>,
+    volume: watch::Sender<f32>,
+}
+
+struct State {
+    ui: UiSink,
+    tx: mpsc::UnboundedSender<Internal>,
+    epoch: u64,
+    instance: Option<Instance>,
+    gw: Option<GatewayHandle>,
+    gw_rx: Option<mpsc::Receiver<GwEvent>>,
+    call_rx: Option<mpsc::Receiver<CallEvent>>,
+    selected: String,
+    voice: Option<Voice>,
+    login_task: Option<JoinHandle<()>>,
+    browser_login: Option<BrowserLogin>,
+    mfa_ticket: Option<String>,
+    quality: Quality,
+    /// Picking a source in the portal (generation of the pick).
+    picking: Option<u64>,
+    /// Window picked, waiting for the audio-app answer.
+    pending_window: Option<capture::Capture>,
+    share: Option<Share>,
+    watching: Option<Watching>,
+    view_size: (u32, u32),
+    volume: f32,
+}
+
+async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Backend for RealBackend {
+    async fn run(self, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiSink) {
+        let (tx, mut int_rx) = mpsc::unbounded_channel();
+        let mut st = State {
+            ui,
+            tx,
+            epoch: 0,
+            instance: None,
+            gw: None,
+            gw_rx: None,
+            call_rx: None,
+            selected: String::new(),
+            voice: None,
+            login_task: None,
+            browser_login: None,
+            mfa_ticket: None,
+            quality: Quality::P1080_30,
+            picking: None,
+            pending_window: None,
+            share: None,
+            watching: None,
+            view_size: (0, 0),
+            volume: 1.0,
+        };
+        st.startup().await;
+        loop {
+            tokio::select! {
+                cmd = cmds.recv() => match cmd {
+                    Some(c) => st.handle(c).await,
+                    None => break,
+                },
+                ev = recv_opt(&mut st.gw_rx) => match ev {
+                    Some(e) => st.on_gateway(e).await,
+                    None => st.gw_rx = None,
+                },
+                ev = recv_opt(&mut st.call_rx) => match ev {
+                    Some(e) => st.on_call(e).await,
+                    None => st.call_rx = None,
+                },
+                Some(i) = int_rx.recv() => st.on_internal(i).await,
+            }
+        }
+        st.leave_voice().await;
+    }
+}
+
+impl State {
+    fn next_epoch(&mut self) -> u64 {
+        self.epoch += 1;
+        self.epoch
+    }
+
+    async fn instance(&mut self) -> anyhow::Result<Instance> {
+        if let Some(i) = &self.instance {
+            return Ok(i.clone());
+        }
+        let i = fluxer_api::discover(INSTANCE).await?;
+        self.instance = Some(i.clone());
+        Ok(i)
+    }
+
+    async fn startup(&mut self) {
+        let inst = match self.instance().await {
+            Ok(i) => i,
+            Err(e) => {
+                self.ui.send(Ev::LoginError(format!("Can't reach {INSTANCE}: {e:#}")));
+                return;
+            }
+        };
+        if let Some(token) = fluxer_api::load_token() {
+            self.connect_gateway(&inst, &token).await;
+        }
+    }
+
+    /// Connects with `token`; on success shows the main screen, on a rejected token clears it.
+    async fn connect_gateway(&mut self, inst: &Instance, token: &str) {
+        match fluxer_api::Gateway::connect(inst, token).await {
+            Ok((gw, rx)) => {
+                self.gw = Some(gw);
+                self.gw_rx = Some(rx);
+                let snap = self.snapshot();
+                let name = snap.user.as_ref().map(user_name).unwrap_or_default();
+                self.ui.send(Ev::LoggedIn { user_name: name });
+                self.selected = snap.guilds.first().map(|g| g.id.clone()).unwrap_or_default();
+                self.send_guilds(&snap);
+                self.send_channels(&snap);
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("Invalid or revoked token") {
+                    let _ = fluxer_api::clear_token();
+                    self.ui.send(Ev::LoginError("Your session expired. Please log in again.".into()));
+                } else {
+                    self.ui.send(Ev::LoginError(format!("Could not connect: {msg}")));
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.gw.as_ref().map(|g| g.state()).unwrap_or_default()
+    }
+
+    // ---- UI commands ----
+
+    async fn handle(&mut self, cmd: UiCommand) {
+        match cmd {
+            UiCommand::BrowserLogin => self.browser_login().await,
+            UiCommand::CancelLogin => self.cancel_login(),
+            UiCommand::PasswordLogin { email, password } => self.password_login(email, password).await,
+            UiCommand::Mfa { code } => self.mfa(code).await,
+            UiCommand::SelectGuild(id) => {
+                self.selected = id;
+                let snap = self.snapshot();
+                self.send_channels(&snap);
+            }
+            UiCommand::Join { guild_id, channel_id } => self.join(guild_id, channel_id).await,
+            UiCommand::Leave => {
+                self.leave_voice().await;
+                self.ui.send(Ev::Left);
+            }
+            UiCommand::ShareScreen => self.pick(capture::SourceKind::Screen),
+            UiCommand::ShareWindow => self.pick(capture::SourceKind::Window),
+            UiCommand::ShareWindowAudio(pid) => {
+                if let Some(cap) = self.pending_window.take() {
+                    self.start_share(cap, pid).await;
+                }
+            }
+            UiCommand::CancelShareWindow => self.pending_window = None,
+            UiCommand::StopShare => self.stop_share().await,
+            UiCommand::Watch(identity) => self.watch(identity).await,
+            UiCommand::StopWatch => self.stop_watch(),
+            UiCommand::SetVolume(v) => {
+                self.volume = v;
+                if let Some(w) = &self.watching {
+                    w.volume.send_replace(v);
+                }
+            }
+            UiCommand::ViewSize { width, height } => {
+                self.view_size = (width, height);
+                if let Some(w) = &self.watching {
+                    w.size.send_replace((width, height));
+                }
+            }
+            UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::Logout => {
+                self.cancel_login();
+                self.leave_voice().await;
+                self.gw = None; // dropping the last handle closes the gateway
+                self.gw_rx = None;
+                self.selected.clear();
+                let _ = fluxer_api::clear_token();
+                self.ui.send(Ev::LoggedOut);
+            }
+        }
+    }
+
+    // ---- login ----
+
+    async fn browser_login(&mut self) {
+        self.cancel_login();
+        let inst = match self.instance().await {
+            Ok(i) => i,
+            Err(e) => return self.ui.send(Ev::LoginError(format!("Can't reach {INSTANCE}: {e:#}"))),
+        };
+        let login = match fluxer_api::browser_login_start(&inst).await {
+            Ok(l) => l,
+            Err(e) => return self.ui.send(Ev::LoginError(format!("{e:#}"))),
+        };
+        // The UI opens the URL (xdg-open).
+        self.ui.send(Ev::BrowserLoginCode { code: login.code.clone(), url: login.url_to_open.clone() });
+        self.browser_login = Some(login.clone());
+        let tx = self.tx.clone();
+        self.login_task = Some(tokio::spawn(async move {
+            let msg = loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                match fluxer_api::browser_login_poll(&inst, &login).await {
+                    Ok(None) => {}
+                    Ok(Some(token)) => break Internal::Token(token),
+                    Err(e) => break Internal::LoginFailed(format!("{e:#}")),
+                }
+            };
+            let _ = tx.send(msg);
+        }));
+    }
+
+    fn cancel_login(&mut self) {
+        if let Some(t) = self.login_task.take() {
+            t.abort();
+        }
+        self.mfa_ticket = None;
+        if let (Some(login), Some(inst)) = (self.browser_login.take(), self.instance.clone()) {
+            tokio::spawn(async move {
+                let _ = fluxer_api::browser_login_cancel(&inst, &login).await;
+            });
+        }
+    }
+
+    async fn password_login(&mut self, email: String, password: String) {
+        self.cancel_login();
+        let inst = match self.instance().await {
+            Ok(i) => i,
+            Err(e) => return self.ui.send(Ev::LoginError(format!("Can't reach {INSTANCE}: {e:#}"))),
+        };
+        let tx = self.tx.clone();
+        let ui = self.ui.clone();
+        self.login_task = Some(tokio::spawn(async move {
+            let msg = match fluxer_api::password_login(&inst, &email, &password).await {
+                Ok(LoginOutcome::Token(t)) => Internal::Token(t),
+                Ok(LoginOutcome::MfaRequired { ticket, .. }) => Internal::Mfa(ticket),
+                Ok(LoginOutcome::IpAuthorizationRequired { ticket, email }) => {
+                    let to = email.map(|e| format!(" to {e}")).unwrap_or_default();
+                    ui.send(Ev::LoginError(format!(
+                        "New location: open the link we emailed{to} to approve this login. Waiting…"
+                    )));
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        match fluxer_api::ip_authorization_poll(&inst, &ticket).await {
+                            Ok(None) => {}
+                            Ok(Some(t)) => break Internal::Token(t),
+                            Err(e) => break Internal::LoginFailed(format!("{e:#}")),
+                        }
+                    }
+                }
+                Err(e) => Internal::LoginFailed(api_message(&e)),
+            };
+            let _ = tx.send(msg);
+        }));
+    }
+
+    async fn mfa(&mut self, code: String) {
+        let Some(ticket) = self.mfa_ticket.clone() else {
+            return self.ui.send(Ev::LoginError("Login expired, start again.".into()));
+        };
+        let inst = match self.instance().await {
+            Ok(i) => i,
+            Err(e) => return self.ui.send(Ev::LoginError(format!("{e:#}"))),
+        };
+        let tx = self.tx.clone();
+        self.login_task = Some(tokio::spawn(async move {
+            let msg = match fluxer_api::mfa_totp(&inst, &ticket, &code).await {
+                Ok(t) => Internal::Token(t),
+                Err(e) => Internal::LoginFailed(api_message(&e)),
+            };
+            let _ = tx.send(msg);
+        }));
+    }
+
+    async fn on_token(&mut self, token: String) {
+        self.login_task = None;
+        self.browser_login = None;
+        self.mfa_ticket = None;
+        if let Err(e) = fluxer_api::save_token(&token) {
+            tracing::warn!("could not save token: {e:#}");
+        }
+        match self.instance().await {
+            Ok(inst) => self.connect_gateway(&inst, &token).await,
+            Err(e) => self.ui.send(Ev::LoginError(format!("{e:#}"))),
+        }
+    }
+
+    // ---- gateway ----
+
+    async fn on_gateway(&mut self, ev: GwEvent) {
+        match ev {
+            GwEvent::Ready | GwEvent::GuildsChanged => {
+                let snap = self.snapshot();
+                if !snap.guilds.iter().any(|g| g.id == self.selected) {
+                    self.selected = snap.guilds.first().map(|g| g.id.clone()).unwrap_or_default();
+                }
+                self.send_guilds(&snap);
+                self.send_channels(&snap);
+            }
+            GwEvent::VoiceStatesChanged { guild_id, channel_id } => {
+                let snap = self.snapshot();
+                if guild_id == self.selected {
+                    self.send_channels(&snap);
+                }
+                let ours = self.voice.as_ref().is_some_and(|v| Some(&v.channel_id) == channel_id.as_ref());
+                if ours {
+                    self.sync_e2ee(&snap).await;
+                    self.check_watched_still_live(&snap);
+                }
+            }
+            GwEvent::VoiceServer(vs) => self.on_voice_server(vs).await,
+            GwEvent::VoiceError(msg) => {
+                if self.voice.is_some() {
+                    self.leave_voice().await;
+                    self.ui.send(Ev::Left);
+                    self.ui.send(Ev::Error(msg));
+                }
+            }
+            GwEvent::Disconnected(msg) => {
+                self.leave_voice().await;
+                self.gw = None;
+                self.gw_rx = None;
+                if msg.contains("Invalid or revoked token") {
+                    let _ = fluxer_api::clear_token();
+                }
+                self.ui.send(Ev::LoggedOut);
+                self.ui.send(Ev::LoginError(format!("Disconnected: {msg}")));
+            }
+        }
+    }
+
+    async fn join(&mut self, guild_id: String, channel_id: String) {
+        let Some(gw) = self.gw.clone() else { return };
+        let snap = self.snapshot();
+        let Some(ch) = snap.guilds.iter().find(|g| g.id == guild_id).and_then(|g| g.voice_channels.iter().find(|c| c.id == channel_id))
+        else {
+            return self.ui.send(Ev::Error("Unknown channel.".into()));
+        };
+        let channel_name = ch.name.clone();
+        self.leave_voice().await;
+        let epoch = self.next_epoch();
+        gw.join_voice(&guild_id, &channel_id);
+        self.voice = Some(Voice { guild_id, channel_id, channel_name, epoch, conn: None, call: None, e2ee: None });
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(JOIN_TIMEOUT).await;
+            let _ = tx.send(Internal::JoinTimeout(epoch));
+        });
+    }
+
+    async fn on_voice_server(&mut self, vs: fluxer_api::VoiceServer) {
+        if self.voice.is_none() {
+            return;
+        }
+        // A new grant (join, move, region change) replaces the current room.
+        let had_call = self.voice.as_ref().is_some_and(|v| v.call.is_some());
+        if had_call {
+            self.stop_share().await;
+            self.stop_watch();
+            self.call_rx = None;
+            if let Some(call) = self.voice.as_mut().and_then(|v| v.call.take()) {
+                tokio::spawn(call.leave());
+            }
+        }
+        let epoch = self.next_epoch();
+        let v = self.voice.as_mut().expect("checked above");
+        v.epoch = epoch;
+        v.conn = Some(vs.connection_id.clone());
+        v.e2ee = vs.e2ee_key.is_some().then_some(true);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = tokio::time::timeout(JOIN_TIMEOUT, Call::connect(&vs.endpoint, &vs.token, vs.e2ee_key))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out connecting to the voice server")));
+            let _ = tx.send(Internal::CallConnected(epoch, res));
+        });
+    }
+
+    /// Follows the channel-wide E2EE status like official clients (voice spec §2).
+    async fn sync_e2ee(&mut self, snap: &Snapshot) {
+        let Some(v) = &mut self.voice else { return };
+        let (Some(call), Some(current)) = (&v.call, v.e2ee) else { return };
+        let Some(g) = snap.guilds.iter().find(|g| g.id == v.guild_id) else { return };
+        if !g.voice_e2ee {
+            return;
+        }
+        let Some(ch) = g.voice_channels.iter().find(|c| c.id == v.channel_id) else { return };
+        let total = ch.members.len();
+        let capable = ch.members.iter().filter(|m| m.e2ee_capable).count();
+        if total == 0 || capable == 0 {
+            return; // 'none': leave as is
+        }
+        let want = capable == total;
+        if want != current {
+            call.set_e2ee(want).await;
+            v.e2ee = Some(want);
+        }
+    }
+
+    /// Spec: when the publisher's `self_stream` goes false, stop watching.
+    fn check_watched_still_live(&mut self, snap: &Snapshot) {
+        let Some(w) = &self.watching else { return };
+        let live = self.find_member(snap, &w.identity).is_some_and(|m| m.self_stream);
+        if !live {
+            self.stop_watch();
+        }
+    }
+
+    fn find_member<'a>(&self, snap: &'a Snapshot, identity: &str) -> Option<&'a fluxer_api::VoiceMember> {
+        let v = self.voice.as_ref()?;
+        snap.guilds
+            .iter()
+            .find(|g| g.id == v.guild_id)?
+            .voice_channels
+            .iter()
+            .find(|c| c.id == v.channel_id)?
+            .members
+            .iter()
+            .find(|m| m.identity() == identity)
+    }
+
+    /// Stops share and watch, leaves the LiveKit room and the voice channel.
+    async fn leave_voice(&mut self) {
+        self.stop_share().await;
+        self.stop_watch();
+        self.picking = None;
+        self.pending_window = None;
+        self.call_rx = None;
+        let Some(v) = self.voice.take() else { return };
+        if let Some(call) = v.call {
+            call.leave().await;
+        }
+        if let Some(gw) = &self.gw {
+            gw.leave_voice();
+        }
+    }
+
+    // ---- call ----
+
+    async fn on_call(&mut self, ev: CallEvent) {
+        match ev {
+            CallEvent::StreamStarted { .. } => {}
+            CallEvent::StreamEnded { identity } => {
+                if self.watching.as_ref().is_some_and(|w| w.identity == identity) {
+                    self.stop_watch();
+                }
+            }
+            CallEvent::Disconnected(msg) => {
+                self.leave_voice().await;
+                self.ui.send(Ev::Left);
+                self.ui.send(Ev::Error(format!("Voice disconnected: {msg}")));
+            }
+        }
+    }
+
+    async fn on_internal(&mut self, i: Internal) {
+        match i {
+            Internal::Token(t) => self.on_token(t).await,
+            Internal::Mfa(ticket) => {
+                self.login_task = None;
+                self.mfa_ticket = Some(ticket);
+                self.ui.send(Ev::MfaRequired);
+            }
+            Internal::LoginFailed(msg) => {
+                self.login_task = None;
+                self.browser_login = None;
+                self.ui.send(Ev::LoginError(msg));
+            }
+            Internal::CallConnected(epoch, res) => {
+                let current = self.voice.as_ref().is_some_and(|v| v.epoch == epoch && v.call.is_none());
+                match res {
+                    Ok((call, rx)) if current => {
+                        let v = self.voice.as_mut().expect("checked");
+                        v.call = Some(call);
+                        let (channel_id, channel_name) = (v.channel_id.clone(), v.channel_name.clone());
+                        self.call_rx = Some(rx);
+                        self.ui.send(Ev::Joined { channel_id, channel_name });
+                        let snap = self.snapshot();
+                        self.sync_e2ee(&snap).await;
+                        self.send_channels(&snap);
+                    }
+                    Ok((call, _)) => {
+                        tokio::spawn(call.leave());
+                    }
+                    Err(e) if current => {
+                        self.leave_voice().await;
+                        self.ui.send(Ev::Left);
+                        self.ui.send(Ev::Error(format!("Could not join voice: {e:#}")));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Internal::JoinTimeout(epoch) => {
+                if self.voice.as_ref().is_some_and(|v| v.epoch == epoch && v.call.is_none()) {
+                    self.leave_voice().await;
+                    self.ui.send(Ev::Left);
+                    self.ui.send(Ev::Error("Joining the voice channel timed out.".into()));
+                }
+            }
+            Internal::Picked(epoch, kind, res) => {
+                if self.picking != Some(epoch) {
+                    return; // left or logged out meanwhile; dropping the capture closes it
+                }
+                self.picking = None;
+                let cap = match res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if !msg.to_lowercase().contains("cancel") {
+                            self.ui.send(Ev::Error(format!("Screen share failed: {msg}")));
+                        }
+                        return;
+                    }
+                };
+                save_restore_token(kind, cap.restore_token());
+                match kind {
+                    capture::SourceKind::Screen => self.start_share(cap, None).await,
+                    capture::SourceKind::Window => {
+                        self.pending_window = Some(cap);
+                        let apps = tokio::task::spawn_blocking(capture::list_audio_apps).await;
+                        let apps = match apps {
+                            Ok(Ok(a)) => a,
+                            Ok(Err(e)) => {
+                                tracing::warn!("list_audio_apps: {e:#}");
+                                vec![]
+                            }
+                            Err(_) => vec![],
+                        };
+                        self.ui.send(Ev::AudioApps(
+                            apps.into_iter().map(|a| AudioAppInfo { pid: a.pid, name: a.name }).collect(),
+                        ));
+                    }
+                }
+            }
+            Internal::CaptureEnded(epoch) => {
+                if self.share.as_ref().is_some_and(|s| s.epoch == epoch) {
+                    self.stop_share().await;
+                }
+            }
+            Internal::WatchEnded(epoch) => {
+                if self.watching.as_ref().is_some_and(|w| w.epoch == epoch) {
+                    self.stop_watch();
+                }
+            }
+        }
+    }
+
+    // ---- share ----
+
+    fn pick(&mut self, kind: capture::SourceKind) {
+        if self.voice.as_ref().and_then(|v| v.call.as_ref()).is_none() {
+            return self.ui.send(Ev::Error("Join a voice channel first.".into()));
+        }
+        if self.share.is_some() || self.picking.is_some() {
+            return;
+        }
+        self.pending_window = None;
+        let epoch = self.next_epoch();
+        self.picking = Some(epoch);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = capture::pick(kind, load_restore_token(kind)).await;
+            let _ = tx.send(Internal::Picked(epoch, kind, res));
+        });
+    }
+
+    async fn start_share(&mut self, cap: capture::Capture, audio_pid: Option<u32>) {
+        let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) else { return };
+        let (width, height, fps) = self.quality.params();
+        let max_bitrate = match self.quality {
+            Quality::P720_30 => 3_000_000,
+            Quality::P1080_30 => 4_500_000,
+            Quality::P1080_60 => 6_000_000,
+        };
+        let opts = ShareOptions { width, height, fps, max_bitrate, with_audio: audio_pid.is_some() };
+        let handle = match call.start_share(opts).await {
+            Ok(h) => h,
+            Err(e) => return self.ui.send(Ev::Error(format!("Could not publish the stream: {e:#}"))),
+        };
+        let video = handle.clone();
+        let started = cap.start(move |f| {
+            let format = if f.bgra { PixelFormat::Bgra } else { PixelFormat::Bgrx };
+            video.push_video(&VideoFrame { width: f.width, height: f.height, stride: f.stride, data: f.data, format });
+        });
+        if let Err(e) = started {
+            call.stop_share().await;
+            return self.ui.send(Ev::Error(format!("Capture failed: {e:#}")));
+        }
+        let mut has_audio = false;
+        let audio = audio_pid.and_then(|pid| {
+            let h = handle.clone();
+            // push_audio re-chunks to 10 ms itself.
+            match capture::capture_app_audio(pid, move |pcm| h.push_audio(pcm)) {
+                Ok(a) => {
+                    has_audio = true;
+                    Some(a)
+                }
+                Err(e) => {
+                    self.ui.send(Ev::Error(format!("App audio capture failed: {e:#}")));
+                    None
+                }
+            }
+        });
+        if let Some(gw) = &self.gw {
+            gw.set_streaming(true);
+        }
+
+        let epoch = self.next_epoch();
+        let (stop, stop_rx) = oneshot::channel::<()>();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = cap.ended() => { let _ = tx.send(Internal::CaptureEnded(epoch)); }
+                _ = stop_rx => {}
+            }
+            drop(audio);
+            drop(cap);
+        });
+        self.share = Some(Share { epoch, _stop: stop });
+
+        let mut status = format!("{width}×{height} · {fps} fps");
+        if has_audio {
+            status += " · app audio";
+        }
+        self.ui.send(Ev::ShareStarted { status });
+    }
+
+    async fn stop_share(&mut self) {
+        let Some(share) = self.share.take() else { return };
+        drop(share); // stops capture + audio
+        if let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) {
+            call.stop_share().await;
+        }
+        if let Some(gw) = &self.gw {
+            gw.set_streaming(false);
+        }
+        self.ui.send(Ev::ShareStopped);
+    }
+
+    // ---- watch ----
+
+    async fn watch(&mut self, identity: String) {
+        let snap = self.snapshot();
+        let Some(m) = self.find_member(&snap, &identity) else {
+            return self.ui.send(Ev::Error("Join this voice channel to watch.".into()));
+        };
+        let (Some(key), true) = (m.stream_key.clone(), m.self_stream) else {
+            return self.ui.send(Ev::Error("That user is not streaming.".into()));
+        };
+        let name = m.display_name.clone();
+        self.stop_watch();
+        let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) else {
+            return self.ui.send(Ev::Error("Still connecting to voice.".into()));
+        };
+        let call_handle = call.watch(&identity).await;
+        let mut handle = match call_handle {
+            Ok(h) => h,
+            Err(e) => return self.ui.send(Ev::Error(format!("Could not watch: {e:#}"))),
+        };
+        if let Some(gw) = &self.gw {
+            gw.set_viewing(vec![key]);
+        }
+        handle.set_target_size(self.view_size.0, self.view_size.1);
+        handle.set_volume(self.volume);
+        let (size, mut size_rx) = watch::channel(self.view_size);
+        let (volume, mut vol_rx) = watch::channel(self.volume);
+        let epoch = self.next_epoch();
+        let tx = self.tx.clone();
+        let mut sink = self.ui.frame_sink();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    f = handle.next_frame() => match f {
+                        Some(f) => {
+                            let (w, h) = (f.width(), f.height());
+                            sink.push(w, h, |px| f.write_rgba(px, w * 4));
+                        }
+                        None => break,
+                    },
+                    Ok(()) = size_rx.changed() => {
+                        let (w, h) = *size_rx.borrow_and_update();
+                        handle.set_target_size(w, h);
+                    }
+                    Ok(()) = vol_rx.changed() => handle.set_volume(*vol_rx.borrow_and_update()),
+                }
+            }
+            let _ = tx.send(Internal::WatchEnded(epoch));
+        });
+        self.watching = Some(Watching { epoch, task, identity: identity.clone(), size, volume });
+        self.ui.send(Ev::WatchStarted { user_id: identity, name });
+    }
+
+    fn stop_watch(&mut self) {
+        let Some(w) = self.watching.take() else { return };
+        w.task.abort(); // drops the WatchHandle: unsubscribes
+        if let Some(gw) = &self.gw {
+            gw.set_viewing(vec![]);
+        }
+        self.ui.send(Ev::WatchEnded);
+    }
+
+    // ---- UI lists ----
+
+    fn send_guilds(&self, snap: &Snapshot) {
+        let guilds = snap
+            .guilds
+            .iter()
+            .filter(|g| !g.unavailable || !g.name.is_empty())
+            .map(|g| GuildInfo { id: g.id.clone(), name: g.name.clone() })
+            .collect();
+        self.ui.send(Ev::Guilds(guilds));
+    }
+
+    fn send_channels(&self, snap: &Snapshot) {
+        let Some(g) = snap.guilds.iter().find(|g| g.id == self.selected) else { return };
+        let me = snap.user.as_ref().map(|u| u.id.as_str());
+        let my_conn = self.voice.as_ref().and_then(|v| v.conn.as_deref());
+        let channels = g
+            .voice_channels
+            .iter()
+            .map(|c| ChannelInfo {
+                id: c.id.clone(),
+                name: if c.rtc_p2p { format!("{} (P2P, unsupported)", c.name) } else { c.name.clone() },
+                members: c
+                    .members
+                    .iter()
+                    .map(|m| MemberInfo {
+                        id: m.identity(),
+                        name: m.display_name.clone(),
+                        live: m.self_stream,
+                        me: Some(m.user_id.as_str()) == me && Some(m.connection_id.as_str()) == my_conn,
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.ui.send(Ev::Channels { guild_id: g.id.clone(), channels });
+    }
+}
+
+fn user_name(u: &fluxer_api::User) -> String {
+    if u.display_name.is_empty() { u.username.clone() } else { u.display_name.clone() }
+}
+
+/// User-facing text for login errors (API message when there is one).
+fn api_message(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<fluxer_api::ApiError>() {
+        Some(api) if api.code == "INVALID_CODE" => "Invalid code.".into(),
+        Some(api) if !api.message.is_empty() => api.message.clone(),
+        _ => format!("{e:#}"),
+    }
+}
+
+// ---- portal restore tokens: ~/.config/fluxshare/restore-{screen,window} ----
+
+fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let name = match kind {
+        capture::SourceKind::Screen => "restore-screen",
+        capture::SourceKind::Window => "restore-window",
+    };
+    Some(base.join("fluxshare").join(name))
+}
+
+fn load_restore_token(kind: capture::SourceKind) -> Option<String> {
+    let t = std::fs::read_to_string(restore_path(kind)?).ok()?;
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
+/// Restore tokens are single use: save the new one after every pick.
+fn save_restore_token(kind: capture::SourceKind, token: Option<String>) {
+    let Some(path) = restore_path(kind) else { return };
+    let res = match token {
+        Some(t) => path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, t)),
+        None => std::fs::remove_file(&path).or(Ok(())),
+    };
+    if let Err(e) = res {
+        tracing::warn!("restore token {}: {e}", path.display());
+    }
+}

@@ -15,6 +15,8 @@ and per-app audio capture. Linux only; Windows has stubs that return errors.
   apart, and the slice may run past the last row.
 - `size()`: the portal's size hint until the format is negotiated, then the live size. It
   updates when a shared window is resized.
+- `ended().await` resolves when the cast ends on the system side (portal session `Closed`, e.g.
+  GNOME's "stop sharing", or the PipeWire stream going to error/unconnected).
 - `stop(self)` and `Drop` both stop the thread and close the portal session. That removes
   GNOME's "sharing" indicator.
 - `AudioApp { pid, name, icon_name }`. `list_audio_apps()` lists every process with an open

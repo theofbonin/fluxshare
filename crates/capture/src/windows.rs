@@ -19,6 +19,10 @@ impl Capture {
         bail!("screen capture is not implemented on Windows yet")
     }
 
+    pub async fn ended(&self) {
+        std::future::pending().await
+    }
+
     pub fn stop(self) {}
 
     pub fn size(&self) -> (u32, u32) {

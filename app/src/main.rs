@@ -1,10 +1,16 @@
 mod backend;
 mod mock;
+mod real;
 mod ui;
 
 use slint::ComponentHandle;
 
 fn main() -> anyhow::Result<()> {
+    // Before anything touches PipeWire: libwebrtc's weak pw_* stubs shadow libpipewire until loaded.
+    media::init_pipewire();
+    let level = if std::env::var_os("FLUXSHARE_DEBUG").is_some() { tracing::Level::DEBUG } else { tracing::Level::WARN };
+    tracing_subscriber::fmt().with_max_level(level).with_writer(std::io::stderr).init();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let demo = has("--mock-demo");
@@ -17,8 +23,7 @@ fn main() -> anyhow::Result<()> {
     if has("--mock") || demo {
         backend::spawn(mock::MockBackend::new(demo), rx, sink)?;
     } else {
-        // Real backend (fluxer-api + media + capture) plugs in here once those crates are ready.
-        anyhow::bail!("real backend not wired yet; run with --mock (or --mock-demo)");
+        backend::spawn(real::RealBackend, rx, sink)?;
     }
 
     app.run()?;

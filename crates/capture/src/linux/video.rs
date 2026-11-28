@@ -30,6 +30,7 @@ pub struct Capture {
     fd: Mutex<Option<OwnedFd>>,
     size: Arc<AtomicU64>,
     worker: Mutex<Option<Worker>>,
+    ended: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 struct Worker {
@@ -80,6 +81,7 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
         fd: Mutex::new(Some(fd)),
         size: Arc::new(AtomicU64::new(pack(w.max(0) as u32, h.max(0) as u32))),
         worker: Mutex::new(None),
+        ended: Arc::new(tokio::sync::watch::channel(false).0),
     })
 }
 
@@ -102,11 +104,12 @@ impl Capture {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let node_id = self.node_id;
         let size = self.size.clone();
+        let ended = self.ended.clone();
         let on_frame: Box<dyn FnMut(&Frame) + Send> = Box::new(on_frame);
         let thread = std::thread::Builder::new()
             .name("pw-video".into())
             .spawn(move || {
-                if let Err(e) = run(fd, node_id, size, on_frame, quit_rx, &ready_tx) {
+                if let Err(e) = run(fd, node_id, size, ended, on_frame, quit_rx, &ready_tx) {
                     let _ = ready_tx.send(Err(e));
                 }
             })?;
@@ -120,6 +123,31 @@ impl Capture {
                 Err(e)
             }
             Err(_) => bail!("pipewire video thread died"),
+        }
+    }
+
+    /// Resolves when the cast ends on the system side: the portal session was closed (e.g.
+    /// GNOME's "stop sharing" button) or the PipeWire stream errored / disconnected.
+    pub async fn ended(&self) {
+        use futures_util::StreamExt;
+        let mut rx = self.ended.subscribe();
+        let stream_ended = async move {
+            let _ = rx.wait_for(|e| *e).await;
+        };
+        let portal_closed = async {
+            match &self.session {
+                Some(s) => match s.receive_closed().await {
+                    Ok(mut closed) => {
+                        closed.next().await;
+                    }
+                    Err(_) => std::future::pending().await,
+                },
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = stream_ended => {}
+            () = portal_closed => {}
         }
     }
 
@@ -168,12 +196,14 @@ struct State {
     on_frame: Box<dyn FnMut(&Frame) + Send>,
     info: VideoInfoRaw,
     size: Arc<AtomicU64>,
+    ended: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 fn run(
     fd: OwnedFd,
     node_id: u32,
     size: Arc<AtomicU64>,
+    ended: Arc<tokio::sync::watch::Sender<bool>>,
     on_frame: Box<dyn FnMut(&Frame) + Send>,
     quit_rx: pw::channel::Receiver<()>,
     ready_tx: &std::sync::mpsc::SyncSender<Result<()>>,
@@ -195,10 +225,16 @@ fn run(
         on_frame,
         info: VideoInfoRaw::default(),
         size,
+        ended,
     };
     let _listener = stream
         .add_local_listener_with_user_data(state)
-        .state_changed(|_, _, old, new| tracing::debug!("video stream {old:?} -> {new:?}"))
+        .state_changed(|_, st, old, new| {
+            tracing::debug!("video stream {old:?} -> {new:?}");
+            if matches!(new, pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected) {
+                st.ended.send_replace(true);
+            }
+        })
         .param_changed(param_changed)
         .process(process)
         .register()?;

@@ -7,6 +7,11 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
+fluxer-api = { path = "../crates/fluxer-api" }
+media = { path = "../crates/media" }
+capture = { path = "../crates/capture" }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 
 [build-dependencies]

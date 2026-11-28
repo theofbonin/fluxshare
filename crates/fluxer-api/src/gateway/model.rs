@@ -29,6 +29,8 @@ pub struct Guild {
     pub name: String,
     /// Not loaded yet; full data arrives with a later GUILD_CREATE.
     pub unavailable: bool,
+    /// Has the `VOICE_E2EE` feature (drives the runtime E2EE toggle, voice spec §2).
+    pub voice_e2ee: bool,
     /// Sorted by position.
     pub voice_channels: Vec<VoiceChannel>,
 }
@@ -52,6 +54,7 @@ pub struct VoiceMember {
     pub self_deaf: bool,
     pub self_stream: bool,
     pub viewer_stream_keys: Vec<String>,
+    pub e2ee_capable: bool,
     /// `guild:channel:connection` when `self_stream`; also the stream key to pass to `set_viewing`.
     pub stream_key: Option<String>,
 }
@@ -112,6 +115,7 @@ struct RawGuild {
 #[derive(Deserialize)]
 struct RawGuildProps {
     name: Option<String>,
+    features: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +153,8 @@ pub(crate) struct RawVoiceState {
     self_stream: bool,
     #[serde(default, deserialize_with = "nd")]
     viewer_stream_keys: Vec<String>,
+    #[serde(default, deserialize_with = "nd")]
+    e2ee_capable: bool,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +168,7 @@ struct RawGuildDelete {
 struct RawGuildUpdate {
     id: String,
     name: Option<String>,
+    features: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +179,10 @@ struct RawPassive {
 }
 
 const GUILD_VOICE: i64 = 2;
+
+fn has_voice_e2ee(features: &[String]) -> bool {
+    features.iter().any(|f| f == "VOICE_E2EE")
+}
 
 #[derive(Default)]
 pub(crate) struct Model {
@@ -193,12 +204,16 @@ impl Model {
                 vec![Event::GuildsChanged]
             }),
             "GUILD_UPDATE" => serde_json::from_value(d).map(|u: RawGuildUpdate| {
-                match (self.guild_mut(&u.id), u.name) {
-                    (Some(g), Some(name)) => {
+                let Some(g) = self.guild_mut(&u.id) else { return vec![] };
+                if let Some(f) = u.features {
+                    g.voice_e2ee = has_voice_e2ee(&f);
+                }
+                match u.name {
+                    Some(name) => {
                         g.name = name;
                         vec![Event::GuildsChanged]
                     }
-                    _ => vec![],
+                    None => vec![],
                 }
             }),
             "GUILD_DELETE" => serde_json::from_value(d).map(|g: RawGuildDelete| {
@@ -301,17 +316,20 @@ impl Model {
             })
             .collect();
         sort_channels(&mut channels);
+        let (name, features) = g.properties.map(|p| (p.name, p.features)).unwrap_or_default();
         let guild = Guild {
-            name: g.properties.and_then(|p| p.name).unwrap_or_default(),
+            name: name.unwrap_or_default(),
             id: g.id.clone(),
             unavailable: g.unavailable,
+            voice_e2ee: features.as_deref().is_some_and(has_voice_e2ee),
             voice_channels: channels,
         };
         match self.guild_mut(&g.id) {
             Some(existing) => {
                 // An unavailable stub must not wipe a known name.
                 let name = if guild.name.is_empty() { std::mem::take(&mut existing.name) } else { guild.name.clone() };
-                *existing = Guild { name, ..guild };
+                let voice_e2ee = if features.is_none() { existing.voice_e2ee } else { guild.voice_e2ee };
+                *existing = Guild { name, voice_e2ee, ..guild };
             }
             None => self.snap.guilds.push(guild),
         }
@@ -382,6 +400,7 @@ impl Model {
                 self_deaf: vs.self_deaf,
                 self_stream: vs.self_stream,
                 viewer_stream_keys: vs.viewer_stream_keys,
+                e2ee_capable: vs.e2ee_capable,
             });
             if !changed.contains(&Some(cid.clone())) {
                 changed.push(Some(cid.clone()));

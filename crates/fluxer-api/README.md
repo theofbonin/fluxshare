@@ -20,6 +20,7 @@ Manual: `FLUXER_TOKEN=flx_... cargo run -p fluxer-api --example smoke [GUILD_ID 
   Dropping every `GatewayHandle` closes the gateway (code 1000, ends voice).
 - `Snapshot { user, guilds, voice: Option<OwnVoice> }`; voice states live in
   `Guild.voice_channels[].members` (`VoiceMember` with `stream_key` and `identity()` = LiveKit identity).
+- `Guild.voice_e2ee` (`VOICE_E2EE` feature) and `VoiceMember.e2ee_capable` for the runtime E2EE toggle.
 - `Event::VoiceStatesChanged.channel_id` is `Option<String>`; one event per affected channel.
 - IDENTIFY sends `e2ee_capable: true` (media must do LiveKit E2EE with `e2ee_key`).
 - Voice joins use `self_mute: true, self_deaf: false`. Joining makes the guild active (op 14) first.
