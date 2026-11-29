@@ -186,3 +186,24 @@ recommends it; avoids a start-up glitch). `pop_front` per sample under the mutex
 
 #5 + #4 + #7a + bug 2 (trivial, smoothness) → #1 (lock/stall) → #2 (no copy per WGC frame) →
 #3 (NV12 from the VP) → #6 (resize) → bug 1 (device follow).
+
+## Follow-up 2026-11-29: "PC lags while sharing"
+
+Report: a Windows user shared and the whole PC started lagging. Changes (conservative):
+
+- **Priority boost off by default** (`P`). Process ABOVE_NORMAL applies to every thread,
+  including libvpx's encoder threads (VP8 1080p30 ≈ 1-2 cores, 1080p60 ≈ 2 cores, see
+  `crates/media/README.md`), so on a CPU-bound game they preempted the game's threads. GPU
+  scheduling priority HIGH puts our copies/blits ahead of the game's rendering. Both are now
+  opt-in (`FLUXSHARE_PRIORITY=1`); the display-awake request stays; MMCSS "Audio" stays on the
+  audio threads only (~10 ms packets, negligible CPU).
+- **Default quality 720p30** (was 1080p30 in the app): roughly half the pixels to convert and
+  encode. The quality choice is not saved, so this applies to everyone.
+- **Encoder "Auto" default**: VP8 at 720p; at 1080p NVENC if available (Linux only), else VP8.
+- **Picker always shown** on Windows (also with one screen), so nothing is captured unasked.
+
+Checked and left as is: capture is capped at the share fps (`MinUpdateInterval` 0.9/fps on
+24H2, our pacer everywhere, `push_video` pacing), the WGC callback does no GPU work, 3-buffer
+pool, fenced readback off the lock, GPU downscale before readback, idle capture without viewers.
+Still open from the list above: NV12 output from the video processor (#3, saves the CPU
+BGRA→I420 step) and picking the monitor's adapter on hybrid-GPU laptops (#11).

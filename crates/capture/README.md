@@ -166,8 +166,9 @@ Same API, plus Windows-only items: `Source`, `list_sources(kind)`, `Capture::pid
   tree, other PIDs are ignored). 48 kHz stereo i16 via `AUTOCONVERTPCM`, one WASAPI packet per
   callback (~10 ms). Capture thread registered with MMCSS "Audio".
   `list_audio_apps`/`playing_audio_apps` enumerate audio sessions of all active output devices.
-- `set_streaming_priority(true/false)`: process ABOVE_NORMAL, GPU scheduling priority HIGH
-  (`D3DKMTSetProcessSchedulingPriorityClass`), display kept on; restored on `false` (unless
-  the user changed the priority meanwhile).
-  `FLUXSHARE_NO_PRIORITY=1` disables it.
+- `set_streaming_priority(true/false)`: display kept on; with `FLUXSHARE_PRIORITY=1` also process
+  ABOVE_NORMAL and GPU scheduling priority HIGH (`D3DKMTSetProcessSchedulingPriorityClass`), off
+  by default because it let our encoder threads and GPU copies preempt games (stutter). Restored
+  on `false` (unless the user changed the priority meanwhile). `FLUXSHARE_NO_PRIORITY=1`
+  disables it all.
 - Check from Linux: `cargo check --target x86_64-pc-windows-msvc -p capture`.
