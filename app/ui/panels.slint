@@ -1,13 +1,15 @@
 import { Button, CheckBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { UiState, GuildItem, ChannelItem, MemberItem } from "state.slint";
+import { UiState, GuildItem, ChannelItem, MemberItem, ConfirmationAction } from "state.slint";
 
 component GuildIcon inherits Rectangle {
     in property <GuildItem> guild;
     property <bool> selected: UiState.selected-guild == guild.id;
     width: 44px;
     height: 44px;
-    border-radius: selected ? 14px : 22px;
+    border-radius: selected ? 12px : 15px;
+    border-width: 1px;
+    border-color: selected ? Theme.highlight : Theme.border;
     background: selected ? Theme.accent : ta.has-hover ? Theme.selected : Theme.surface;
     Text {
         text: guild.initials;
@@ -15,6 +17,7 @@ component GuildIcon inherits Rectangle {
         font-weight: 600;
     }
     ta := TouchArea {
+        mouse-cursor: pointer;
         clicked => { UiState.select-guild(guild.id); }
     }
 }
@@ -36,7 +39,7 @@ component MemberRow inherits Rectangle {
     in property <MemberItem> m;
     property <bool> watchable: m.live && !m.me;
     height: 24px;
-    border-radius: 4px;
+    border-radius: 7px;
     background: UiState.watching == m.id ? Theme.selected : (watchable && ta.has-hover) ? Theme.hover : transparent;
     HorizontalLayout {
         padding-left: 24px;
@@ -78,14 +81,22 @@ component ChannelRow inherits VerticalLayout {
     property <bool> current: UiState.current-channel == ch.id;
     spacing: 1px;
     Rectangle {
-        height: 30px;
-        border-radius: 4px;
+        height: 36px;
+        border-radius: 7px;
         background: current ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
         HorizontalLayout {
             padding-left: 8px;
             padding-right: 8px;
+            spacing: 8px;
+            Text {
+                text: current ? "●" : "○";
+                color: current ? Theme.ok : Theme.muted;
+                vertical-alignment: center;
+            }
             Text {
                 text: ch.name;
+                horizontal-alignment: left;
+                horizontal-stretch: 1;
                 color: current ? Theme.text : Theme.muted;
                 font-weight: current ? 600 : 400;
                 vertical-alignment: center;
@@ -93,6 +104,7 @@ component ChannelRow inherits VerticalLayout {
             }
         }
         ta := TouchArea {
+            mouse-cursor: current ? default : pointer;
             clicked => {
                 if (!current) {
                     UiState.join-channel(ch.id);
@@ -106,15 +118,35 @@ component ChannelRow inherits VerticalLayout {
 component VoicePanel inherits Rectangle {
     background: Theme.bg;
     VerticalLayout {
-        padding: 8px;
-        spacing: 6px;
-        Text {
-            text: "Voice connected · " + UiState.current-channel-name;
-            color: Theme.ok;
-            font-size: 12px;
-            overflow: elide;
+        padding: 10px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 1;
+                Text {
+                    text: "● Voice connected";
+                    font-weight: 600;
+                    color: Theme.ok;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+                Text {
+                    text: UiState.current-channel-name;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+            }
+            Button {
+                width: 32px;
+                height: 32px;
+                icon: @image-url("icons/leave-call.svg");
+                accessible-label: "Leave voice channel";
+                clicked => { UiState.pending-confirmation = ConfirmationAction.leave-channel; }
+            }
         }
-        if !UiState.sharing: HorizontalLayout {
+        if !UiState.sharing: VerticalLayout {
             spacing: 6px;
             Button {
                 text: "Share screen";
@@ -143,24 +175,22 @@ component VoicePanel inherits Rectangle {
                 clicked => { UiState.stop-share(); }
             }
         }
-        Button {
-            text: "Leave";
-            clicked => { UiState.leave(); }
-        }
     }
 }
 
 export component ChannelPanel inherits Rectangle {
-    width: 240px;
+    in property <length> panel-width: 232px;
+    width: panel-width;
     background: Theme.panel;
     VerticalLayout {
         Rectangle {
-            height: 44px;
+            height: 60px;
             HorizontalLayout {
                 padding-left: 12px;
                 padding-right: 12px;
                 Text {
-                    text: UiState.selected-guild-name;
+                    text: UiState.selected-guild-name == "" ? "Servers" : UiState.selected-guild-name;
+                    font-size: 16px;
                     color: Theme.text;
                     font-weight: 600;
                     vertical-alignment: center;
@@ -170,7 +200,7 @@ export component ChannelPanel inherits Rectangle {
             Rectangle {
                 y: parent.height - 1px;
                 height: 1px;
-                background: Theme.bg;
+                background: Theme.border;
             }
         }
         ScrollView {
@@ -179,6 +209,19 @@ export component ChannelPanel inherits Rectangle {
                 padding: 8px;
                 spacing: 2px;
                 alignment: start;
+                Text {
+                    text: "Voice channels";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    font-weight: 600;
+                    height: 28px;
+                    vertical-alignment: center;
+                }
+                if UiState.channels.length == 0: Text {
+                    text: "No voice channels";
+                    color: Theme.muted;
+                    font-size: 12px;
+                }
                 for c in UiState.channels: ChannelRow { ch: c; }
             }
         }
@@ -199,8 +242,8 @@ export component ChannelPanel inherits Rectangle {
         }
         if UiState.current-channel != "": VoicePanel { }
         Rectangle {
-            height: 48px;
-            background: #232428;
+            height: 54px;
+            background: Theme.bg;
             HorizontalLayout {
                 padding: 8px;
                 spacing: 6px;
@@ -212,7 +255,10 @@ export component ChannelPanel inherits Rectangle {
                     horizontal-stretch: 1;
                 }
                 Button {
-                    text: "Settings";
+                    width: 32px;
+                    height: 32px;
+                    icon: @image-url("icons/settings.svg");
+                    accessible-label: "Settings";
                     clicked => { UiState.settings-open = !UiState.settings-open; }
                 }
             }
