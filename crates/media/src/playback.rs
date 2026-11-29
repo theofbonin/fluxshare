@@ -195,15 +195,18 @@ mod win {
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, mpsc};
     use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, anyhow};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-        MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient,
+        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
     };
-    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
     use windows::Win32::System::Threading::{
         AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent, WaitForMultipleObjects,
     };
@@ -219,6 +222,8 @@ mod win {
     const PRIME: usize = RATE as usize / 25 * CHANNELS;
     /// WASAPI buffer: 40 ms (in 100 ns units).
     const BUFFER_HNS: i64 = 400_000;
+    /// How often the default output device is checked (Windows sends no error when it changes).
+    const DEVICE_CHECK: Duration = Duration::from_secs(1);
 
     struct Ring {
         queue: VecDeque<i16>,
@@ -261,7 +266,11 @@ mod win {
                             break;
                         }
                         (Err(e), None) => tracing::debug!("audio output lost ({e:#}), reopening"),
-                        (Ok(()), _) => break, // quit
+                        (Ok(Exit::Quit), _) => break,
+                        (Ok(Exit::DeviceChanged), _) => {
+                            tracing::debug!("default audio output changed, reopening");
+                            continue;
+                        }
                     }
                     if unsafe { WaitForMultipleObjects(&[q.0], false, 500) } == WAIT_OBJECT_0 {
                         break;
@@ -302,15 +311,33 @@ mod win {
         }
     }
 
-    /// Plays until `quit` (Ok) or a device error (Err). Sends `ready` once the stream runs.
+    enum Exit {
+        Quit,
+        DeviceChanged,
+    }
+
+    fn device_id(device: &IMMDevice) -> Option<String> {
+        let id = unsafe { device.GetId() }.ok()?;
+        let s = unsafe { id.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(id.0 as *const _)) };
+        s
+    }
+
+    fn default_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+        device_id(&unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?)
+    }
+
+    /// Plays until `quit`, the default output changes (Ok) or a device error (Err). Sends `ready`
+    /// once the stream runs.
     fn run(
         ring: &Mutex<Ring>,
         volume: &AtomicU32,
         quit: &Event,
         ready: &mut Option<mpsc::Sender<Result<()>>>,
-    ) -> Result<()> {
+    ) -> Result<Exit> {
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }?;
         let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.context("no audio output")?;
+        let id = device_id(&device);
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }?;
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -328,15 +355,27 @@ mod win {
         unsafe { client.SetEventHandle(event.0) }?;
         let render: IAudioRenderClient = unsafe { client.GetService() }?;
         let size = unsafe { client.GetBufferSize() }? as usize;
+        // Pre-fill with silence (avoids a start-up glitch).
+        unsafe { render.GetBuffer(size as u32) }?;
+        unsafe { render.ReleaseBuffer(size as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) }?;
         unsafe { client.Start() }?;
         if let Some(tx) = ready.take() {
             let _ = tx.send(Ok(()));
         }
-        let result = (|| -> Result<()> {
+        let mut checked = Instant::now();
+        let result = (|| -> Result<Exit> {
             loop {
                 let wait = unsafe { WaitForMultipleObjects(&[event.0, quit.0], false, 2000) };
                 if wait.0 == WAIT_OBJECT_0.0 + 1 {
-                    return Ok(());
+                    return Ok(Exit::Quit);
+                }
+                if checked.elapsed() >= DEVICE_CHECK {
+                    checked = Instant::now();
+                    if let Some(new) = default_id(&enumerator)
+                        && id.as_ref() != Some(&new)
+                    {
+                        return Ok(Exit::DeviceChanged);
+                    }
                 }
                 let padding = unsafe { client.GetCurrentPadding() }? as usize;
                 let n = size.saturating_sub(padding);
