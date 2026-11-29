@@ -39,6 +39,10 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         s.set_login_busy(true);
         Some(UiCommand::BrowserLogin)
     });
+    on!(on_create_account, (), |_app, _s| {
+        open_url("https://fluxer.com/register");
+        None
+    });
     on!(on_cancel_login, (), |app, s| {
         s.set_login_stage(LoginStage::Start);
         s.set_login_busy(false);

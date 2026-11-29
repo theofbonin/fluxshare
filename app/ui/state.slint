@@ -55,6 +55,7 @@ export global UiState {
     in-out property <bool> nvenc-available;        // show the NVIDIA choice
 
     callback browser-login();
+    callback create-account();                     // opens the sign-up page in the browser
     callback cancel-login();
     callback password-login(string, string);
     callback submit-mfa(string);

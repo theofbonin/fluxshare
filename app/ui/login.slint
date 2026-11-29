@@ -59,6 +59,11 @@ export component LoginScreen inherits Rectangle {
                             enabled: !UiState.login-busy && email.text != "" && pw.text != "";
                             clicked => { UiState.password-login(email.text, pw.text); }
                         }
+                        Button {
+                            text: "Create account";
+                            accessible-label: "Create a Fluxer account in your browser";
+                            clicked => { UiState.create-account(); }
+                        }
                     }
 
                     if UiState.login-stage == LoginStage.browser: VerticalLayout {
