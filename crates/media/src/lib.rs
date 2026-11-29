@@ -139,8 +139,10 @@ impl Call {
             bail!("already sharing");
         }
         let h264_ok = self.inner.negotiation.everyone_decodes_h264();
-        let (published, handle) = share::publish(&self.inner.room, opts, h264_ok).await?;
+        let (failed_tx, failed) = tokio::sync::oneshot::channel();
+        let (published, handle) = share::publish(&self.inner.room, opts, h264_ok, failed_tx).await?;
         *share = Some(published);
+        tokio::spawn(encoder_fallback(Arc::downgrade(&self.inner), failed));
         Ok(handle)
     }
 
@@ -192,6 +194,19 @@ impl Call {
         if let Err(e) = self.inner.room.close().await {
             tracing::debug!("room close: {e}");
         }
+    }
+}
+
+/// Waits for the share's encoder to fail (the sender is dropped when the share ends first) and
+/// then republishes it in VP8, if that share is still the current one.
+async fn encoder_fallback(inner: Weak<Inner>, failed: tokio::sync::oneshot::Receiver<TrackSid>) {
+    let Ok(sid) = failed.await else { return };
+    let Some(inner) = inner.upgrade() else { return };
+    let mut share = inner.share.lock().await;
+    if let Some(published) = share.as_mut().filter(|p| *p.video_sid() == sid)
+        && let Err(e) = published.fallback_to_vp8(&inner.room).await
+    {
+        tracing::warn!("encoder fallback: {e:#}");
     }
 }
 

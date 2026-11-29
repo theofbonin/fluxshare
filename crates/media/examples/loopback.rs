@@ -4,7 +4,7 @@
 //! checks frame size, colours and audio level.
 //!
 //!   cargo run -p media --example loopback -- [both|pub|sub] [--wrong-key] [--disable-e2ee] [--preview] [--secs N] [--url ws://..]
-//!       [--src WxH] [--out WxH] [--fps N] [--encoder vp8|h264|nvenc]
+//!       [--src WxH] [--out WxH] [--fps N] [--encoder vp8|h264|nvenc|auto]
 //!
 //! --preview: "pub" also runs the self-preview (15 fps, 320x180, converted to RGBA).
 //! --nv12: "pub" pushes the test pattern as NV12 instead of BGRx.
@@ -12,7 +12,9 @@
 //! and checks that nothing arrives while paused (after 0.5 s) and that frames resume.
 //! --src / --out / --fps: test-pattern size (default 1920x1080), published size (1280x720) and
 //! fps (30, also the push rate). Keep 16:9 so the subscriber's 960x540 check holds.
-//! --encoder: "pub" asks for that encoder and prints the one really used.
+//! --encoder: "pub" asks for that encoder and prints the one really used (auto: VP8 up to 720p,
+//! NVENC above if available). If a non-VP8 encoder produces nothing (e.g. NVENC at 4608x2592,
+//! over its 4096 limit), the share is republished in VP8 after ~6 s.
 //!
 //! Exit code 0 = expectations met. With --wrong-key nothing decodable may arrive, unless
 //! --disable-e2ee is also given (both sides then call `set_e2ee(false)` and send plaintext).
@@ -68,6 +70,7 @@ fn args() -> Args {
                 a.encoder = match it.next().as_deref() {
                     Some("h264") => Encoder::H264,
                     Some("nvenc") => Encoder::Nvenc,
+                    Some("auto") => Encoder::Auto,
                     _ => Encoder::Vp8,
                 }
             }

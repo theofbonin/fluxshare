@@ -34,6 +34,10 @@ const IDLE_KEEPALIVE: Duration = Duration::from_secs(1);
 /// A new output size is used only once the source size has been stable this long: every size
 /// change makes libwebrtc re-create the VP8 encoder (25-55 MB calloc + keyframe).
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// A hardware/H.264 encoder that produced no frame in this many consecutive stats samples
+/// (2 s apart) while frames were pushed and someone watched is considered broken: the share is
+/// republished in VP8 (otherwise viewers just see black).
+const FAILED_SAMPLES: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct ShareOptions {
@@ -68,6 +72,9 @@ pub enum Encoder {
     /// NVIDIA NVENC H.264 (Linux only, see [`nvenc_available`]). The CUDA context exists only
     /// while such a share runs.
     Nvenc,
+    /// The most stable choice for this system and size: NVENC above 720p when available,
+    /// else VP8 (see [`Encoder::resolve`]).
+    Auto,
 }
 
 impl Encoder {
@@ -76,6 +83,19 @@ impl Encoder {
             Encoder::Vp8 => "VP8 (software)",
             Encoder::H264 => "H.264 (software)",
             Encoder::Nvenc => "H.264 (NVIDIA)",
+            Encoder::Auto => "Auto",
+        }
+    }
+
+    /// The concrete encoder `Auto` stands for at `width` x `height`: VP8 up to 720p (cheap
+    /// enough everywhere, every viewer decodes it), NVENC above that when available. Others
+    /// are returned unchanged. The usual fallbacks (viewers without H.264, NVENC failing)
+    /// still apply afterwards.
+    pub fn resolve(self, width: u32, height: u32) -> Encoder {
+        match self {
+            Encoder::Auto if (width as u64 * height as u64) > 1280 * 720 && nvenc_available() => Encoder::Nvenc,
+            Encoder::Auto => Encoder::Vp8,
+            e => e,
         }
     }
 
@@ -197,6 +217,9 @@ pub(crate) struct Published {
     video: TrackSid,
     audio: Option<TrackSid>,
     viewer_poll: tokio::task::AbortHandle,
+    /// For the VP8 fallback: the handle's state and the video track's publish options.
+    inner: std::sync::Weak<ShareInner>,
+    video_opts: TrackPublishOptions,
     /// Dropped after unpublishing: no new NVENC encoders after that.
     #[cfg(target_os = "linux")]
     _nvenc: Option<nvenc::Guard>,
@@ -212,12 +235,55 @@ impl Published {
             }
         }
     }
+
+    /// The video track whose encoder [`publish`]'s `failed` channel reports.
+    pub(crate) fn video_sid(&self) -> &TrackSid {
+        &self.video
+    }
+
+    /// The encoder stopped producing frames: publish the same source again as VP8, then drop
+    /// the broken track (and the NVENC guard). The [`ShareHandle`] keeps working unchanged.
+    pub(crate) async fn fallback_to_vp8(&mut self, room: &Room) -> Result<()> {
+        let Some(inner) = self.inner.upgrade() else { return Ok(()) };
+        tracing::warn!("{} produced no frames; republishing the screen share in VP8", inner.encoder().label());
+        let opts = TrackPublishOptions {
+            video_codec: VideoCodec::VP8,
+            video_encoder: VideoEncoderBackend::Auto,
+            ..self.video_opts.clone()
+        };
+        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(inner.video.clone()));
+        let lp = room.local_participant();
+        // New track first, so viewers always see a screen share in the room.
+        let published = lp
+            .publish_track(LocalTrack::Video(track.clone()), opts.clone())
+            .await
+            .context("republishing screen share video in VP8")?;
+        self.viewer_poll.abort();
+        let old = std::mem::replace(&mut self.video, published.sid());
+        if let Err(e) = lp.unpublish_track(&old).await {
+            tracing::warn!("unpublish {old}: {e}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self._nvenc = None;
+        }
+        inner.encoder.store(Encoder::Vp8 as u8, Ordering::Relaxed);
+        self.video_opts = opts;
+        self.viewer_poll = tokio::spawn(poll_viewers(self.inner.clone(), track, None)).abort_handle();
+        Ok(())
+    }
 }
 
-/// `h264_ok`: every viewer that advertised its codecs can decode H.264.
-pub(crate) async fn publish(room: &Room, opts: ShareOptions, h264_ok: bool) -> Result<(Published, ShareHandle)> {
+/// `h264_ok`: every viewer that advertised its codecs can decode H.264. When a non-VP8 encoder
+/// stops producing frames, `failed` gets the video track's sid (see [`Published::fallback_to_vp8`]).
+pub(crate) async fn publish(
+    room: &Room,
+    opts: ShareOptions,
+    h264_ok: bool,
+    failed: tokio::sync::oneshot::Sender<TrackSid>,
+) -> Result<(Published, ShareHandle)> {
     let fps = opts.fps.max(1);
-    let mut encoder = opts.encoder;
+    let mut encoder = opts.encoder.resolve(opts.width, opts.height);
     if encoder != Encoder::Vp8 && !h264_ok {
         tracing::warn!("a participant cannot decode H.264; sharing in VP8");
         encoder = Encoder::Vp8;
@@ -233,7 +299,7 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions, h264_ok: bool) -> R
         encoder = Encoder::Vp8;
     }
     let (video_codec, video_encoder) = match encoder {
-        Encoder::Vp8 => (VideoCodec::VP8, VideoEncoderBackend::Auto),
+        Encoder::Vp8 | Encoder::Auto => (VideoCodec::VP8, VideoEncoderBackend::Auto),
         Encoder::H264 => (VideoCodec::H264, VideoEncoderBackend::Software),
         Encoder::Nvenc => (VideoCodec::H264, VideoEncoderBackend::Nvenc),
     };
@@ -243,22 +309,20 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions, h264_ok: bool) -> R
 
     let video = NativeVideoSource::new(VideoResolution { width: opts.width, height: opts.height }, true);
     let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(video.clone()));
+    let video_opts = TrackPublishOptions {
+        source: TrackSource::Screenshare,
+        stream: "screen_share".into(),
+        video_codec,
+        video_encoder,
+        simulcast: false,
+        video_encoding: Some(VideoEncoding { max_bitrate, max_framerate: fps as f64 }),
+        degradation_preference: Some(DegradationPreference::MaintainResolution),
+        dtx: false,
+        red: true,
+        ..Default::default()
+    };
     let video_pub = lp
-        .publish_track(
-            LocalTrack::Video(track.clone()),
-            TrackPublishOptions {
-                source: TrackSource::Screenshare,
-                stream: "screen_share".into(),
-                video_codec,
-                video_encoder,
-                simulcast: false,
-                video_encoding: Some(VideoEncoding { max_bitrate, max_framerate: fps as f64 }),
-                degradation_preference: Some(DegradationPreference::MaintainResolution),
-                dtx: false,
-                red: true,
-                ..Default::default()
-            },
-        )
+        .publish_track(LocalTrack::Video(track.clone()), video_opts.clone())
         .await
         .context("publishing screen share video")?;
 
@@ -317,13 +381,17 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions, h264_ok: bool) -> R
             preview: Arc::default(),
             viewers: tokio::sync::watch::Sender::new(true),
             encoder: AtomicU8::new(encoder as u8),
+            pushed: AtomicU64::new(0),
         }),
     };
-    let viewer_poll = tokio::spawn(poll_viewers(Arc::downgrade(&handle.inner), track)).abort_handle();
+    let failed = (encoder != Encoder::Vp8).then_some(failed);
+    let viewer_poll = tokio::spawn(poll_viewers(Arc::downgrade(&handle.inner), track, failed)).abort_handle();
     let published = Published {
         video: video_pub.sid(),
         audio: audio_sid,
         viewer_poll,
+        inner: Arc::downgrade(&handle.inner),
+        video_opts,
         #[cfg(target_os = "linux")]
         _nvenc: nvenc_guard,
     };
@@ -333,32 +401,51 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions, h264_ok: bool) -> R
 /// With dynacast the SFU turns our only encoding off while nobody subscribes. Mirror that into
 /// `ShareInner::viewers` so `push_video` can skip its work (and the app can pause capture).
 /// Also reads the encoder actually in use from the stats (libwebrtc may fall back), every 2 s
-/// until known, then every 10 s.
-async fn poll_viewers(inner: std::sync::Weak<ShareInner>, track: LocalVideoTrack) {
+/// until known, then every 10 s. With `failed` (non-VP8 encoders), the stats are read every 2 s
+/// for the whole share and `failed` fires once the encoder stops producing frames.
+async fn poll_viewers(
+    inner: std::sync::Weak<ShareInner>,
+    track: LocalVideoTrack,
+    mut failed: Option<tokio::sync::oneshot::Sender<TrackSid>>,
+) {
     let mut tick = tokio::time::interval(VIEWER_POLL);
     let (mut n, mut known) = (0u32, false);
+    // Failure check: (frames pushed, frames encoded) at the last sample, and the bad streak.
+    let (mut last, mut bad) = (None::<(u64, u32)>, 0u32);
     loop {
         tick.tick().await;
         n += 1;
-        if n % if known { 20 } else { 4 } == 0 {
-            let implementation = track.get_stats().await.ok().and_then(|stats| {
+        let layers = track.publishing_layers();
+        // No layers = no sender (yet / any more): unknown, assume watched.
+        let watched = layers.is_empty() || layers.iter().any(|l| l.active);
+        if n % if known && failed.is_none() { 20 } else { 4 } == 0 {
+            let outbound = track.get_stats().await.ok().and_then(|stats| {
                 stats.into_iter().find_map(|s| match s {
-                    RtcStats::OutboundRtp(o) => Encoder::from_implementation(&o.outbound.encoder_implementation),
+                    RtcStats::OutboundRtp(o) => Some(o.outbound),
                     _ => None,
                 })
             });
-            if let Some(e) = implementation {
+            let Some(inner) = inner.upgrade() else { break };
+            if let Some(e) = outbound.as_ref().and_then(|o| Encoder::from_implementation(&o.encoder_implementation)) {
                 known = true;
-                let Some(inner) = inner.upgrade() else { break };
                 if inner.encoder.swap(e as u8, Ordering::Relaxed) != e as u8 {
                     tracing::info!("screen share encoder: {}", e.label());
                 }
             }
+            if failed.is_some() {
+                let now = (inner.pushed.load(Ordering::Relaxed), outbound.map_or(0, |o| o.frames_encoded));
+                // Only judge while the SFU wants our video (else the encoder idles on purpose).
+                let stalled = last.is_some_and(|(p, e)| now.0 >= p + 2 && now.1 == e);
+                bad = if !layers.is_empty() && watched && stalled { bad + 1 } else { 0 };
+                last = Some(now);
+                if bad >= FAILED_SAMPLES
+                    && let Some(tx) = failed.take()
+                {
+                    let _ = tx.send(track.sid());
+                }
+            }
         }
         let Some(inner) = inner.upgrade() else { break };
-        let layers = track.publishing_layers();
-        // No layers = no sender (yet / any more): unknown, assume watched.
-        let watched = layers.is_empty() || layers.iter().any(|l| l.active);
         inner.viewers.send_if_modified(|v| {
             let changed = *v != watched;
             if changed {
@@ -390,6 +477,14 @@ struct ShareInner {
     viewers: tokio::sync::watch::Sender<bool>,
     /// `Encoder` as u8: the one in use (see `poll_viewers`).
     encoder: AtomicU8,
+    /// Frames handed to the video source (for the encoder failure check).
+    pushed: AtomicU64,
+}
+
+impl ShareInner {
+    fn encoder(&self) -> Encoder {
+        Encoder::from_u8(self.encoder.load(Ordering::Relaxed))
+    }
 }
 
 /// Self-preview tap. Idle (one atomic load per pushed frame) unless a [`PreviewHandle`] exists.
@@ -517,7 +612,7 @@ impl ShareHandle {
     /// The encoder in use: the requested one, or VP8 if it was unavailable. Corrected from the
     /// encoder stats a few seconds into the share if libwebrtc fell back on its own.
     pub fn encoder(&self) -> Encoder {
-        Encoder::from_u8(self.inner.encoder.load(Ordering::Relaxed))
+        self.inner.encoder()
     }
 
     /// Converts the frame to I420 (scaling down if needed) and hands it to the encoder.
@@ -598,6 +693,7 @@ impl ShareHandle {
             buffer: out,
         };
         s.video.capture_frame(&frame);
+        s.pushed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether anyone currently watches the share (dynacast keeps our encoder on), updated
@@ -696,5 +792,14 @@ mod tests {
         assert_eq!(default_bitrate(1920, 1080, 30), 4_500_000);
         assert_eq!(default_bitrate(1920, 1080, 60), 6_000_000);
         assert_eq!(default_bitrate(3840, 2160, 120), 9_000_000);
+    }
+
+    #[test]
+    fn auto_encoder() {
+        assert_eq!(Encoder::Auto.resolve(1280, 720), Encoder::Vp8);
+        let hd = if nvenc_available() { Encoder::Nvenc } else { Encoder::Vp8 };
+        assert_eq!(Encoder::Auto.resolve(1920, 1080), hd);
+        assert_eq!(Encoder::H264.resolve(1920, 1080), Encoder::H264);
+        assert_eq!(Encoder::Vp8.resolve(1920, 1080), Encoder::Vp8);
     }
 }

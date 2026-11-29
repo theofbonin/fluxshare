@@ -63,9 +63,15 @@ Same shape, with these refinements:
   default) = source size. `set_volume(f32)`: 1.0 = unchanged. `audio_level()` added (peak of the
   last 10 ms, before volume; used by the test, handy for a "has audio" indicator).
 - `ShareOptions { width, height, fps, max_bitrate, with_audio, encoder }`: `Default` = 1280x720@30
-  VP8 (free tier). `encoder: Encoder::{Vp8, H264, Nvenc}` (H264 = OpenH264 software; Nvenc =
-  Linux only, offer it only if `media::nvenc_available()`). Falls back to VP8 if NVENC fails to
+  VP8 (free tier). `encoder: Encoder::{Vp8, H264, Nvenc, Auto}` (H264 = OpenH264 software; Nvenc =
+  Linux only, offer it only if `media::nvenc_available()`; Auto = `Encoder::resolve`: VP8 up to
+  1280x720, NVENC above that if available, else VP8). Falls back to VP8 if NVENC fails to
   probe, or if any participant advertised (codec negotiation) that it cannot decode H.264.
+  Mid-share: with a non-VP8 encoder the outbound stats are read every 2 s; if no frame was
+  encoded in 2 consecutive samples while frames were pushed and the layer was active (e.g. NVENC
+  `nvEncInitializeEncoder` failing, which used to give viewers a black stream), the same source
+  is published again as a VP8 track, then the broken track is unpublished and the NVENC guard
+  dropped (`Published::fallback_to_vp8`). The `ShareHandle` keeps working; `encoder()` = VP8.
   `ShareHandle::encoder()` = the encoder in use (from the encoder stats after ~2 s; show this). `max_bitrate: 0` = Fluxer's formula (720p30 3 Mbps, 1080p30 4.5 Mbps, cap 9 Mbps).
   Frames larger than width x height are scaled down (aspect kept). Frames arriving faster than
   `fps` are dropped before conversion.
@@ -107,7 +113,9 @@ cargo run -p media --example loopback -- pub --secs 16 &  cargo run -p media --e
 cargo run -p media --example loopback -- --pause    # set_video_paused: no frames while paused
 cargo run -p media --example loopback -- --nv12     # NV12 input
 cargo run -p media --example loopback -- --src 2560x1440 --out 1920x1080 --fps 60
-cargo run -p media --example loopback -- --encoder h264     # or nvenc; pub prints the encoder used
+cargo run -p media --example loopback -- --encoder h264     # or nvenc / auto; pub prints the encoder used
+cargo run -p media --example loopback -- --encoder nvenc --src 4608x2592 --out 4608x2592 --fps 15 --secs 16
+#   NVENC rejects > 4096 px: the share must fall back to VP8 (~7 s) and the sub must pass
 ```
 Measured (debug build, 1920x1080 BGRx in, published at 720p30, watched at 960x540, E2EE on):
 about 30 fps received, every frame had the right size and colours, stereo audio arrived (L ≠ R),
