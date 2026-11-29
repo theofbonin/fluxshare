@@ -54,6 +54,10 @@ export global UiState {
     in-out property <int> encoder;                 // 0 = VP8, 1 = H.264, 2 = NVIDIA H.264 (saved setting)
     in-out property <bool> nvenc-available;        // show the NVIDIA choice
 
+    // updates (src/update.rs)
+    in-out property <string> update-version;       // newer release, "" = none
+    in-out property <string> update-status;        // progress while installing, "" = idle
+
     callback browser-login();
     callback create-account();                     // opens the sign-up page in the browser
     callback cancel-login();
@@ -81,4 +85,5 @@ export global UiState {
     callback logout();
     callback set-preview(bool);
     callback preview-resized(float, float);        // physical pixels
+    callback install-update();
 }

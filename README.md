@@ -19,6 +19,21 @@ Download from [Releases](https://github.com/theofbonin/fluxshare/releases/latest
 | Debian 13 / Ubuntu 24.04+ | `fluxshare-*-amd64.deb` | `sudo apt install ./fluxshare-*.deb` |
 | Other Linux | `fluxshare-*-linux-x64.tar.gz` | Unpack, run `./fluxshare` (needs glibc ≥ 2.39, PipeWire) |
 
+### Updates
+
+FluxShare checks GitHub releases (pre-releases included) shortly after start and every 12 h. When a
+newer one exists, an *Update to vX.Y.Z* button appears above your name. It downloads the build for
+your install type, verifies it against the release's `SHA256SUMS`, installs it and restarts:
+
+- **Windows**: replaces the `.exe` in place (the old one is kept as `<exe>.old` and deleted on the next start).
+- **.deb**: runs `pkexec apt-get install` (asks for your password). If that fails, the error shows where the downloaded package is.
+- **tar.gz**: replaces the binary if its folder is writable, otherwise opens the release page.
+- **Flatpak**: no in-app updates (no check is made).
+
+Disable with `--no-update-check` or `FLUXSHARE_NO_UPDATE_CHECK=1`. Developers: debug builds accept
+`FLUXSHARE_FAKE_VERSION=0.1.0` to pretend to be older; `cargo test -p fluxshare -- --ignored update::`
+tests the real API and the tar.gz replace in a temp dir (network).
+
 ## Build (Linux)
 
 Debian 13 packages:

@@ -12,6 +12,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 fluxer-api = { path = "../crates/fluxer-api" }
 media = { path = "../crates/media" }
 capture = { path = "../crates/capture" }
+serde_json.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 
 [build-dependencies]

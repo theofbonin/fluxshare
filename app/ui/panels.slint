@@ -266,6 +266,23 @@ export component ChannelPanel inherits Rectangle {
             }
         }
         if UiState.current-channel != "": VoicePanel { }
+        if UiState.update-version != "": Rectangle {
+            height: 28px;
+            background: update-ta.has-hover ? Theme.hover : Theme.bg;
+            accessible-role: button;
+            accessible-label: update-text.text;
+            accessible-action-default => { UiState.install-update(); }
+            update-text := Text {
+                text: UiState.update-status != "" ? UiState.update-status : "Update to v" + UiState.update-version;
+                color: Theme.highlight;
+                font-size: 12px;
+                overflow: elide;
+            }
+            update-ta := TouchArea {
+                mouse-cursor: UiState.update-status == "" ? pointer : default;
+                clicked => { UiState.install-update(); }
+            }
+        }
         Rectangle {
             height: 54px;
             background: Theme.bg;

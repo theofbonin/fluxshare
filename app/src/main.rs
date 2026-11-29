@@ -5,6 +5,7 @@ mod backend;
 mod mock;
 mod real;
 mod ui;
+mod update;
 
 use slint::ComponentHandle;
 
@@ -29,9 +30,11 @@ fn main() -> anyhow::Result<()> {
     let sink = backend::UiSink::new(app.as_weak());
 
     let done = if has("--mock") || demo {
-        backend::spawn(mock::MockBackend::new(demo), rx, tx.clone(), sink)?
+        backend::spawn(mock::MockBackend::new(demo), rx, tx.clone(), sink)?.0
     } else {
-        backend::spawn(real::RealBackend, rx, tx.clone(), sink)?
+        let (done, rt) = backend::spawn(real::RealBackend, rx, tx.clone(), sink)?;
+        update::start(&app, &rt, tx.clone(), update::enabled(&args));
+        done
     };
 
     // Slint's software renderer breaks when the window moves to a monitor with a different scale
@@ -53,5 +56,6 @@ fn main() -> anyhow::Result<()> {
     // (~2 s); never hang on exit.
     let _ = tx.send(backend::UiCommand::Quit);
     let _ = done.recv_timeout(std::time::Duration::from_millis(3000));
+    update::relaunch_if_requested();
     Ok(())
 }

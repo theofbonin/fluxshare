@@ -330,7 +330,7 @@ fn initials(name: &str) -> String {
     name.split_whitespace().filter_map(|w| w.chars().next()).take(2).flat_map(char::to_uppercase).collect()
 }
 
-fn open_url(url: &str) {
+pub fn open_url(url: &str) {
     #[cfg(windows)]
     let cmd = std::process::Command::new("explorer").arg(url).spawn();
     #[cfg(not(windows))]
