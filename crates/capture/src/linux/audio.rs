@@ -180,13 +180,52 @@ fn list_apps(only_running: bool) -> Result<Vec<AudioApp>> {
         .find_map(|k| lookup(props, &clients, k).filter(|v| !v.is_empty()))
         .cloned()
         .unwrap_or_else(|| format!("pid {pid}"));
+        // Any of the PID's streams may carry the title (running ones first).
+        let mut streams: Vec<&(Props, bool)> = infos
+            .iter()
+            .map(|(_, s)| s)
+            .filter(|(p, _)| stream_pid(p, &clients) == Some(pid))
+            .collect();
+        streams.sort_by_key(|(_, running)| !running);
+        let title = streams.iter().find_map(|(p, _)| media_title(p, &name));
+        let launcher = super::apps::launcher_name(pid).filter(|l| !l.eq_ignore_ascii_case(&name));
         apps.push(AudioApp {
             pid,
-            name,
             icon_name: lookup(props, &clients, "application.icon-name").cloned(),
+            name,
+            title,
+            launcher,
         });
     }
     Ok(apps)
+}
+
+/// The stream's `media.title`, else `media.name` unless it is a generic stream name.
+fn media_title(props: &Props, app_name: &str) -> Option<String> {
+    const GENERIC: &[&str] = &[
+        "-",
+        "playback",
+        "audiostream",
+        "audio stream",
+        "audio",
+        "output",
+        "playstream",
+        "alsa playback",
+        "simple directmedia layer",
+        "sdl audio",
+        "stream",
+        "sound",
+    ];
+    ["media.title", "media.name"]
+        .iter()
+        .filter_map(|k| props.get(*k))
+        .map(|v| v.trim())
+        .find(|v| {
+            v.chars().count() > 1
+                && !GENERIC.contains(&v.to_lowercase().as_str())
+                && !v.eq_ignore_ascii_case(app_name)
+        })
+        .map(str::to_owned)
 }
 
 fn is_playback_node(obj: &GlobalObject<&DictRef>) -> bool {

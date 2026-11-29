@@ -99,7 +99,7 @@ fn sessions(active_only: bool) -> Result<Vec<AudioApp>> {
                 continue;
             }
             let name = process_name(pid).unwrap_or_else(|| format!("PID {pid}"));
-            apps.push(AudioApp { pid, name, icon_name: None });
+            apps.push(AudioApp { pid, name, icon_name: None, title: None, launcher: None });
         }
     }
     Ok(apps)

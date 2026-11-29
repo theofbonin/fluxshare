@@ -725,27 +725,55 @@ impl State {
                             }
                             None => AudioSrc::AllApps,
                         };
-                        // One app playing: just that app. Otherwise: everything except us.
+                        // The shared window's app if GNOME tells us and it has audio streams.
+                        // Else one app playing: just that app. Otherwise: everything except us.
                         #[cfg(not(windows))]
                         let src = {
-                            let apps = audio_apps(capture::playing_audio_apps).await;
-                            let mut names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-                            names.sort_unstable();
-                            names.dedup();
-                            match names[..] {
-                                [one] => AudioSrc::app(&apps, one),
-                                _ => AudioSrc::AllApps,
+                            let apps = audio_apps(capture::list_audio_apps).await;
+                            match shared_window_pids(&cap, &apps).await {
+                                Some((_, mine)) if !mine.is_empty() => {
+                                    let a = apps.iter().find(|a| a.pid == mine[0]);
+                                    let name = a.map_or_else(String::new, |a| a.launcher.clone().unwrap_or_else(|| a.name.clone()));
+                                    let others = apps.iter().map(|a| a.pid).filter(|p| !mine.contains(p)).collect();
+                                    AudioSrc::App { name, pids: mine, others }
+                                }
+                                _ => {
+                                    let apps = audio_apps(capture::playing_audio_apps).await;
+                                    let mut names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+                                    names.sort_unstable();
+                                    names.dedup();
+                                    match names[..] {
+                                        [one] => AudioSrc::app(&apps, one),
+                                        _ => AudioSrc::AllApps,
+                                    }
+                                }
                             }
                         };
                         self.start_share(cap, src).await;
                     }
                     capture::SourceKind::Window => {
+                        #[cfg_attr(windows, allow(unused_mut))]
+                        let mut apps = audio_apps(capture::list_audio_apps).await;
+                        // Rows say what each app plays; the shared window's app comes first,
+                        // titled with the window title.
+                        #[cfg(not(windows))]
+                        {
+                            capture::add_media_titles(&mut apps).await;
+                            if let Some((win, mine)) = shared_window_pids(&cap, &apps).await {
+                                for a in apps.iter_mut().filter(|a| mine.contains(&a.pid) && !win.title.is_empty()) {
+                                    a.title = Some(win.title.clone());
+                                }
+                                apps.sort_by_key(|a| !mine.contains(&a.pid));
+                            }
+                        }
                         self.pending_window = Some(cap);
-                        self.audio_apps = audio_apps(capture::list_audio_apps).await;
+                        self.audio_apps = apps;
                         let mut rows: Vec<AudioAppInfo> = Vec::new();
+                        let mut seen: Vec<&str> = Vec::new();
                         for a in &self.audio_apps {
-                            if !rows.iter().any(|r| r.name == a.name) {
-                                rows.push(AudioAppInfo { pid: a.pid, name: a.name.clone() });
+                            if !seen.contains(&a.name.as_str()) {
+                                seen.push(&a.name);
+                                rows.push(AudioAppInfo { pid: a.pid, name: audio_row_label(&self.audio_apps, &a.name) });
                             }
                         }
                         self.ui.send(Ev::AudioApps(rows));
@@ -1035,6 +1063,28 @@ async fn audio_apps(list: fn() -> anyhow::Result<Vec<capture::AudioApp>>) -> Vec
         }
         Err(_) => vec![],
     }
+}
+
+/// The window shared in `cap` (GNOME) and the PIDs in `apps` that belong to its app.
+#[cfg(not(windows))]
+async fn shared_window_pids(cap: &capture::Capture, apps: &[capture::AudioApp]) -> Option<(capture::SharedWindow, Vec<u32>)> {
+    let win = capture::shared_window(&cap.restore_token()?).await?;
+    let pids = capture::window_audio_pids(&win, apps);
+    tracing::info!("shared window {:?} ({}): audio pids {pids:?}", win.title, win.app_id);
+    Some((win, pids))
+}
+
+/// Picker row text for the apps named `name`: "name (launcher) — what it plays".
+fn audio_row_label(apps: &[capture::AudioApp], name: &str) -> String {
+    let group = || apps.iter().filter(|a| a.name == name);
+    let mut label = name.to_owned();
+    if let Some(l) = group().find_map(|a| a.launcher.as_deref()) {
+        label += &format!(" ({l})");
+    }
+    if let Some(t) = group().find_map(|a| a.title.as_deref()) {
+        label += &format!(" — {t}");
+    }
+    label
 }
 
 /// Starts the audio capture for `src` feeding `share`; `None` for no audio.

@@ -5,8 +5,9 @@
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    AudioCapture, Capture, capture_all_audio_except, capture_app_audio, list_audio_apps, pick,
-    playing_audio_apps,
+    AudioCapture, Capture, SharedWindow, add_media_titles, capture_all_audio_except,
+    capture_app_audio, list_audio_apps, pick, playing_audio_apps, shared_window,
+    window_audio_pids,
 };
 
 #[cfg(windows)]
@@ -41,4 +42,8 @@ pub struct AudioApp {
     pub pid: u32,
     pub name: String,
     pub icon_name: Option<String>,
+    /// What it is playing (MPRIS title, else the stream's media title), if known.
+    pub title: Option<String>,
+    /// Desktop app that launched it, when that differs from `name` (e.g. a terminal).
+    pub launcher: Option<String>,
 }

@@ -38,6 +38,15 @@ and per-app audio capture. Windows: see "Windows" at the end.
   The PID comes from the node's `application.process.id`, else the client's `pipewire.sec.pid`.
   Nodes are bound to read their full props, because the registry omits the PID for
   pipewire-pulse clients.
+- `AudioApp::title`: the stream's `media.title`, else a non-generic `media.name`;
+  `add_media_titles(&mut apps)` replaces it with the MPRIS "artist – title" of a playing/paused
+  player owned by the app's process or a parent. `AudioApp::launcher`: `Name` of the desktop
+  app whose systemd scope (`app-[gnome-]<id>-N.scope`) the process is in, if it differs.
+- `shared_window(restore_token)` (GNOME): the shared window's (desktop app id, title), read from
+  the portal's restore data in the permission store. `window_audio_pids(&win, &apps)`: the PIDs
+  of that app (scope, process tree executables, `.desktop` Exec/StartupWMClass). See
+  `docs/window-audio-detection.md`. `cargo run -p capture --example audio_apps -- [token|app:<id>]`
+  prints both.
 - `playing_audio_apps()`: same, but only apps with a stream whose node is RUNNING (actually
   playing; paused/corked/idle streams don't count).
 - `capture_app_audio(pid, on_pcm)`: 48 kHz stereo interleaved i16 in chunks of one PipeWire
