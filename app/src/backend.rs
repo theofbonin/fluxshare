@@ -154,7 +154,7 @@ pub trait Backend: Send + 'static {
     fn run(self, cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiSink) -> impl Future<Output = ()> + Send;
 }
 
-/// Starts `backend` on its own thread with a small multi-thread tokio runtime. Ctrl+C, SIGTERM
+/// Starts `backend` on its own thread with a single-threaded tokio runtime. Ctrl+C, SIGTERM
 /// and SIGHUP send [`UiCommand::Quit`] through `quit`. When the backend has finished, the UI event
 /// loop is stopped and the returned receiver gets a message.
 pub fn spawn<B: Backend>(
@@ -163,10 +163,9 @@ pub fn spawn<B: Backend>(
     quit: mpsc::UnboundedSender<UiCommand>,
     ui: UiSink,
 ) -> anyhow::Result<std::sync::mpsc::Receiver<()>> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
+    // One thread is enough: media decode/encode, capture and playback run on their own threads.
+    // Nothing here may block it (blocking work goes to spawn_blocking).
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("backend".into()).spawn(move || {
         rt.block_on(async move {
