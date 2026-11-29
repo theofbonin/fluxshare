@@ -49,6 +49,7 @@ export global UiState {
 
     // settings
     in-out property <bool> settings-open;
+    in-out property <bool> add-server-open;        // "+" info panel (create/join servers on the web)
     in-out property <int> quality: 0;              // 0 = 720p30, 1 = 1080p30, 2 = 1080p60
     in-out property <bool> manual-window-audio;
     in-out property <int> encoder: 3;              // 0 = VP8, 1 = H.264, 2 = NVIDIA H.264, 3 = Auto (saved setting)
@@ -59,6 +60,7 @@ export global UiState {
     in-out property <string> update-status;        // progress while installing, "" = idle
 
     callback browser-login();
+    callback open-web-app();                       // opens Fluxer in the browser
     callback create-account();                     // opens the sign-up page in the browser
     callback cancel-login();
     callback password-login(string, string);

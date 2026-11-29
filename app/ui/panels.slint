@@ -45,7 +45,34 @@ component GuildIcon inherits Rectangle {
     }
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { UiState.select-guild(guild.id); }
+        clicked => {
+            UiState.add-server-open = false;
+            UiState.select-guild(guild.id);
+        }
+    }
+}
+
+// "+" at the end of the server list: explains that servers are created/joined on Fluxer itself.
+component AddServerIcon inherits Rectangle {
+    width: 44px;
+    height: 44px;
+    border-radius: 15px;
+    border-width: 1px;
+    border-color: UiState.add-server-open ? Theme.highlight : Theme.border;
+    background: ta.has-hover || UiState.add-server-open ? Theme.selected : Theme.surface;
+    accessible-role: button;
+    accessible-label: "Create or join a server";
+    accessible-action-default => { UiState.add-server-open = true; }
+    Text {
+        text: "+";
+        color: Theme.highlight;
+        font-size: 22px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { UiState.add-server-open = !UiState.add-server-open; }
     }
 }
 
@@ -58,6 +85,7 @@ export component GuildBar inherits Rectangle {
             spacing: 8px;
             alignment: start;
             for g in UiState.guilds: GuildIcon { guild: g; }
+            AddServerIcon { }
         }
     }
 }

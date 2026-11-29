@@ -139,6 +139,37 @@ component ChoiceRow inherits Rectangle {
     }
 }
 
+component AddServerView inherits Card {
+    card-width: 360px;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text {
+            text: "Create or join a server";
+            color: Theme.text;
+            font-size: 16px;
+            font-weight: 600;
+        }
+        Text {
+            text: "FluxShare can't create or join servers. Do that in the official Fluxer app or on the website, and the server will show up here automatically.";
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: "Close";
+                clicked => { UiState.add-server-open = false; }
+            }
+            Button {
+                text: "Open Fluxer in browser";
+                primary: true;
+                clicked => { UiState.open-web-app(); }
+            }
+        }
+    }
+}
+
 component SettingsView inherits Card {
     card-width: 360px;
     VerticalLayout {
@@ -294,7 +325,7 @@ component VideoView inherits VerticalLayout {
 
 export component MainArea inherits Rectangle {
     background: Theme.surface;
-    property <int> view: UiState.settings-open ? 1 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.watching != "" ? 3 : 0;
+    property <int> view: UiState.settings-open ? 1 : UiState.add-server-open ? 5 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.watching != "" ? 3 : 0;
     if view == 0: VerticalLayout {
         padding: 20px;
         spacing: 12px;
@@ -394,6 +425,10 @@ export component MainArea inherits Rectangle {
                 }
             }
         }
+    }
+    if view == 5: AddServerView {
+        width: 100%;
+        height: 100%;
     }
     if view == 1: SettingsView {
         width: 100%;
