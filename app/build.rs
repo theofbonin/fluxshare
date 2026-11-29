@@ -7,6 +7,11 @@ fn main() {
     if var("CARGO_CFG_TARGET_OS") == "linux" && var("CARGO_CFG_TARGET_ENV") == "gnu" {
         println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
     }
-    let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
+    // @tr() text is translated from translations/<lang>/LC_MESSAGES/fluxshare.po, compiled into
+    // the binary. No default context, so one .po entry serves every use of the same text.
+    let config = slint_build::CompilerConfiguration::new()
+        .with_style("fluent-dark".into())
+        .with_bundled_translations("translations")
+        .with_default_translation_context(slint_build::DefaultTranslationContext::None);
     slint_build::compile_with_config("ui/app.slint", config).expect("slint compile");
 }

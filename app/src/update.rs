@@ -21,6 +21,7 @@ use slint::ComponentHandle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::backend::UiCommand;
+use crate::i18n::tr;
 use crate::ui::{AppWindow, UiState};
 
 const REPO: &str = "theofbonin/fluxshare";
@@ -53,7 +54,7 @@ pub fn start(app: &AppWindow, rt: &tokio::runtime::Handle, quit: UnboundedSender
         if s.get_update_version().is_empty() || INSTALLING.swap(true, Ordering::SeqCst) {
             return;
         }
-        s.set_update_status("Downloading…".into());
+        s.set_update_status(tr!("Downloading…").into());
         handle.spawn(install(s.get_update_version().to_string(), weak.clone(), quit.clone()));
     });
 
@@ -201,13 +202,13 @@ async fn install(version: String, app: slint::Weak<AppWindow>, quit: UnboundedSe
     match install_for(&version, &status).await {
         Ok(Some(exe)) => {
             *RELAUNCH.lock().unwrap() = Some(exe);
-            status("Restarting…".into());
+            status(tr!("Restarting…").into());
             let _ = quit.send(UiCommand::Quit);
             return; // stay "installing"
         }
         Ok(None) => status(String::new()), // release page opened instead
         Err(e) => {
-            let msg = format!("Update failed: {e:#}");
+            let msg = tr!("Update failed: {}", format!("{e:#}"));
             ui(Box::new(move |st| {
                 st.set_update_status("".into());
                 st.set_error_text(msg.into());
@@ -277,7 +278,7 @@ async fn install_deb(version: &str, status: &(dyn Fn(String) + Sync)) -> Result<
     blocking(move || Ok(std::fs::create_dir_all(d)?)).await?;
     let path = dir.join(&asset);
     download_verified(version, &asset, &path, status).await?;
-    status("Installing…".into());
+    status(tr!("Installing…").into());
     let p = path.clone();
     let run = blocking(move || Ok(Command::new("pkexec").args(["apt-get", "install", "-y"]).arg(p).status())).await?;
     match run {
@@ -353,7 +354,7 @@ async fn download_verified(version: &str, asset: &str, dest: &Path, status: &(dy
                 && pct != shown
             {
                 shown = pct;
-                status(format!("Downloading {pct}%"));
+                status(tr!("Downloading {}%", pct));
             }
         }
         if buf.len() >= BLOCK || (chunk.is_none() && !buf.is_empty()) {

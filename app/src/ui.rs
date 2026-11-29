@@ -112,6 +112,11 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     on!(on_set_quality, (i), |app, s| Some(UiCommand::SetQuality(Quality::from_index(i))));
     on!(on_set_manual_window_audio, (on), |app, s| Some(UiCommand::SetManualWindowAudio(on)));
     on!(on_set_encoder, (i), |app, s| Some(UiCommand::SetEncoder(encoder_from_index(i))));
+    on!(on_set_language, (i), |app, s| {
+        crate::i18n::apply(i);
+        crate::real::save_language(i);
+        None
+    });
     on!(on_watch_visibility, (v), |app, s| Some(UiCommand::SetWatchVisible(v)));
     on!(on_set_preview, (on), |app, s| {
         if !on {
@@ -393,6 +398,7 @@ mod tests {
     }
 
     /// Renders the "watching" state offscreen: `cargo test -p fluxshare -- --ignored screenshot`.
+    /// `SCREENSHOT_LANG=pt` renders it in Portuguese to target/ui-pt.png instead of docs/ui.png.
     #[test]
     #[ignore]
     fn screenshot() {
@@ -402,6 +408,8 @@ mod tests {
         slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
 
         let app = AppWindow::new().unwrap();
+        let pt = std::env::var("SCREENSHOT_LANG").is_ok_and(|l| l == "pt");
+        crate::i18n::apply(if pt { 2 } else { 1 });
         let m = |id: &str, name: &str, live, me| MemberInfo { id: id.into(), name: name.into(), live, me };
         let ch = |id: &str, name: &str, members| ChannelInfo { id: id.into(), name: name.into(), members };
         apply(&app, BackendEvent::LoggedIn { user_name: "theo".into() });
@@ -441,7 +449,11 @@ mod tests {
             r.render(&mut buf, w as usize);
         });
 
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/ui.png");
+        let path = if pt {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../target/ui-pt.png")
+        } else {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/ui.png")
+        };
         let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
         enc.set_color(png::ColorType::Rgb);
         let bytes: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();

@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::backend::{encoder_status, AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
+use crate::i18n::tr;
 
 const INSTANCE: &str = "https://fluxer.com";
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -223,7 +224,7 @@ impl State {
         let inst = match self.instance().await {
             Ok(i) => i,
             Err(e) => {
-                self.ui.send(Ev::LoginError(format!("Can't reach {INSTANCE}: {e:#}")));
+                self.ui.send(Ev::LoginError(tr!("Can't reach {}: {}", INSTANCE, format!("{e:#}"))));
                 return;
             }
         };
@@ -249,9 +250,9 @@ impl State {
                 let msg = format!("{e:#}");
                 if msg.contains("Invalid or revoked token") {
                     let _ = fluxer_api::clear_token();
-                    self.ui.send(Ev::LoginError("Your session expired. Please log in again.".into()));
+                    self.ui.send(Ev::LoginError(tr!("Your session expired. Please log in again.").into()));
                 } else {
-                    self.ui.send(Ev::LoginError(format!("Could not connect: {msg}")));
+                    self.ui.send(Ev::LoginError(tr!("Could not connect: {}", msg)));
                 }
             }
         }
@@ -377,7 +378,7 @@ impl State {
         self.cancel_login();
         let inst = match self.instance().await {
             Ok(i) => i,
-            Err(e) => return self.ui.send(Ev::LoginError(format!("Can't reach {INSTANCE}: {e:#}"))),
+            Err(e) => return self.ui.send(Ev::LoginError(tr!("Can't reach {}: {}", INSTANCE, format!("{e:#}")))),
         };
         let login = match fluxer_api::browser_login_start(&inst).await {
             Ok(l) => l,
@@ -416,7 +417,7 @@ impl State {
         self.cancel_login();
         let inst = match self.instance().await {
             Ok(i) => i,
-            Err(e) => return self.ui.send(Ev::LoginError(format!("Can't reach {INSTANCE}: {e:#}"))),
+            Err(e) => return self.ui.send(Ev::LoginError(tr!("Can't reach {}: {}", INSTANCE, format!("{e:#}")))),
         };
         let tx = self.tx.clone();
         let ui = self.ui.clone();
@@ -425,10 +426,10 @@ impl State {
                 Ok(LoginOutcome::Token(t)) => Internal::Token(t),
                 Ok(LoginOutcome::MfaRequired { ticket, .. }) => Internal::Mfa(ticket),
                 Ok(LoginOutcome::IpAuthorizationRequired { ticket, email }) => {
-                    let to = email.map(|e| format!(" to {e}")).unwrap_or_default();
-                    ui.send(Ev::LoginError(format!(
-                        "New location: open the link we emailed{to} to approve this login. Waiting…"
-                    )));
+                    ui.send(Ev::LoginError(match email {
+                        Some(e) => tr!("New location: open the link we emailed to {} to approve this login. Waiting…", e),
+                        None => tr!("New location: open the link we emailed to approve this login. Waiting…").into(),
+                    }));
                     loop {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         match fluxer_api::ip_authorization_poll(&inst, &ticket).await {
@@ -446,7 +447,7 @@ impl State {
 
     async fn mfa(&mut self, code: String) {
         let Some(ticket) = self.mfa_ticket.clone() else {
-            return self.ui.send(Ev::LoginError("Login expired, start again.".into()));
+            return self.ui.send(Ev::LoginError(tr!("Login expired, start again.").into()));
         };
         let inst = match self.instance().await {
             Ok(i) => i,
@@ -509,7 +510,7 @@ impl State {
                         let _ = fluxer_api::clear_token();
                     }
                     self.ui.send(Ev::LoggedOut);
-                    self.ui.send(Ev::LoginError(format!("Disconnected: {msg}")));
+                    self.ui.send(Ev::LoginError(tr!("Disconnected: {}", msg)));
                 }
             }
             next = self.gw_rx.as_mut().and_then(|rx| rx.try_recv().ok());
@@ -545,7 +546,7 @@ impl State {
         let snap = self.snapshot();
         let Some(ch) = snap.guilds.iter().find(|g| g.id == guild_id).and_then(|g| g.voice_channels.iter().find(|c| c.id == channel_id))
         else {
-            return self.ui.send(Ev::Error("Unknown channel.".into()));
+            return self.ui.send(Ev::Error(tr!("Unknown channel.").into()));
         };
         let channel_name = ch.name.clone();
         self.leave_voice().await;
@@ -689,7 +690,7 @@ impl State {
             CallEvent::Disconnected(msg) => {
                 self.leave_voice().await;
                 self.ui.send(Ev::Left);
-                self.ui.send(Ev::Error(format!("Voice disconnected: {msg}")));
+                self.ui.send(Ev::Error(tr!("Voice disconnected: {}", msg)));
             }
         }
     }
@@ -726,7 +727,7 @@ impl State {
                     Err(e) if current => {
                         self.leave_voice().await;
                         self.ui.send(Ev::Left);
-                        self.ui.send(Ev::Error(format!("Could not join voice: {e:#}")));
+                        self.ui.send(Ev::Error(tr!("Could not join voice: {}", format!("{e:#}"))));
                     }
                     Err(_) => {}
                 }
@@ -735,7 +736,7 @@ impl State {
                 if self.voice.as_ref().is_some_and(|v| v.epoch == epoch && v.call.is_none()) {
                     self.leave_voice().await;
                     self.ui.send(Ev::Left);
-                    self.ui.send(Ev::Error("Joining the voice channel timed out.".into()));
+                    self.ui.send(Ev::Error(tr!("Joining the voice channel timed out.").into()));
                 }
             }
             Internal::Picked(epoch, kind, res) => {
@@ -748,7 +749,7 @@ impl State {
                     Err(e) => {
                         let msg = format!("{e:#}");
                         if !msg.to_lowercase().contains("cancel") {
-                            self.ui.send(Ev::Error(format!("Screen share failed: {msg}")));
+                            self.ui.send(Ev::Error(tr!("Screen share failed: {}", msg)));
                         }
                         return;
                     }
@@ -845,7 +846,7 @@ impl State {
 
     fn pick(&mut self, kind: capture::SourceKind) {
         if self.voice.as_ref().and_then(|v| v.call.as_ref()).is_none() {
-            return self.ui.send(Ev::Error("Join a voice channel first.".into()));
+            return self.ui.send(Ev::Error(tr!("Join a voice channel first.").into()));
         }
         if self.share.is_some() || self.picking.is_some() {
             return;
@@ -861,21 +862,26 @@ impl State {
                 Ok(l) if !l.is_empty() => l,
                 Ok(_) => {
                     self.picking = None;
-                    return self.ui.send(Ev::Error("Nothing to share was found.".into()));
+                    return self.ui.send(Ev::Error(tr!("Nothing to share was found.").into()));
                 }
                 Err(e) => {
                     self.picking = None;
-                    return self.ui.send(Ev::Error(format!("Listing sources failed: {e:#}")));
+                    return self.ui.send(Ev::Error(tr!("Listing sources failed: {}", format!("{e:#}"))));
                 }
             };
             let title = match kind {
-                capture::SourceKind::Screen => "Share which screen?",
-                capture::SourceKind::Window => "Share which window?",
+                capture::SourceKind::Screen => tr!("Share which screen?"),
+                capture::SourceKind::Window => tr!("Share which window?"),
             };
             let sources = list
                 .iter()
                 .map(|s| {
-                    let title = if s.app_name.is_empty() { s.title.clone() } else { format!("{} — {}", s.app_name, s.title) };
+                    // Monitors are titled "Screen 1, main (2560×1440)" by the capture crate.
+                    let title = if s.app_name.is_empty() {
+                        s.title.replacen("Screen", tr!("Screen"), 1).replacen(", main", tr!(", main"), 1)
+                    } else {
+                        format!("{} — {}", s.app_name, s.title)
+                    };
                     crate::backend::SourceInfo { id: s.id.clone(), title }
                 })
                 .collect();
@@ -910,7 +916,7 @@ impl State {
         let opts = ShareOptions { width, height, fps, max_bitrate, with_audio, encoder: self.encoder };
         let handle = match call.start_share(opts).await {
             Ok(h) => h,
-            Err(e) => return self.ui.send(Ev::Error(format!("Could not publish the stream: {e:#}"))),
+            Err(e) => return self.ui.send(Ev::Error(tr!("Could not publish the stream: {}", format!("{e:#}")))),
         };
         // Downscale on the GPU before the frame is read back.
         cap.set_max_size(width, height);
@@ -926,12 +932,12 @@ impl State {
             #[cfg(windows)]
             capture::set_streaming_priority(false);
             call.stop_share().await;
-            return self.ui.send(Ev::Error(format!("Capture failed: {e:#}")));
+            return self.ui.send(Ev::Error(tr!("Capture failed: {}", format!("{e:#}"))));
         }
         let audio = match start_audio(&audio_src, handle.clone()) {
             Some(Ok(a)) => Some(a),
             Some(Err(e)) => {
-                self.ui.send(Ev::Error(format!("App audio capture failed: {e:#}")));
+                self.ui.send(Ev::Error(tr!("App audio capture failed: {}", format!("{e:#}"))));
                 None
             }
             None => None,
@@ -943,8 +949,8 @@ impl State {
 
         let mut status = format!("{width}×{height} · {fps} fps");
         match (has_audio, &audio_src) {
-            (true, AudioSrc::App { name, .. }) => status += &format!(" · Audio: {name}"),
-            (true, _) => status += " · Audio: all apps",
+            (true, AudioSrc::App { name, .. }) => status += &format!(" · {}", tr!("Audio: {}", name)),
+            (true, _) => status += &format!(" · {}", tr!("Audio: all apps")),
             (false, _) => {}
         }
         let wanted = self.encoder;
@@ -1036,20 +1042,20 @@ impl State {
     async fn watch(&mut self, identity: String) {
         let snap = self.snapshot();
         let Some(m) = self.find_member(&snap, &identity) else {
-            return self.ui.send(Ev::Error("Join this voice channel to watch.".into()));
+            return self.ui.send(Ev::Error(tr!("Join this voice channel to watch.").into()));
         };
         let (Some(key), true) = (m.stream_key.clone(), m.self_stream) else {
-            return self.ui.send(Ev::Error("That user is not streaming.".into()));
+            return self.ui.send(Ev::Error(tr!("That user is not streaming.").into()));
         };
         let name = m.display_name.clone();
         self.stop_watch();
         let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) else {
-            return self.ui.send(Ev::Error("Still connecting to voice.".into()));
+            return self.ui.send(Ev::Error(tr!("Still connecting to voice.").into()));
         };
         let call_handle = call.watch(&identity).await;
         let mut handle = match call_handle {
             Ok(h) => h,
-            Err(e) => return self.ui.send(Ev::Error(format!("Could not watch: {e:#}"))),
+            Err(e) => return self.ui.send(Ev::Error(tr!("Could not watch: {}", format!("{e:#}")))),
         };
         if let Some(gw) = &self.gw {
             gw.set_viewing(vec![key]);
@@ -1116,7 +1122,7 @@ impl State {
             .iter()
             .map(|c| ChannelInfo {
                 id: c.id.clone(),
-                name: if c.rtc_p2p { format!("{} (P2P, unsupported)", c.name) } else { c.name.clone() },
+                name: if c.rtc_p2p { tr!("{} (P2P, unsupported)", c.name) } else { c.name.clone() },
                 members: c
                     .members
                     .iter()
@@ -1196,7 +1202,7 @@ fn user_name(u: &fluxer_api::User) -> String {
 /// User-facing text for login errors (API message when there is one).
 fn api_message(e: &anyhow::Error) -> String {
     match e.downcast_ref::<fluxer_api::ApiError>() {
-        Some(api) if api.code == "INVALID_CODE" => "Invalid code.".into(),
+        Some(api) if api.code == "INVALID_CODE" => tr!("Invalid code.").into(),
         Some(api) if !api.message.is_empty() => api.message.clone(),
         _ => format!("{e:#}"),
     }
@@ -1233,6 +1239,17 @@ fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
 const MANUAL_WINDOW_AUDIO: &str = "manual_window_audio";
 const PREVIEW: &str = "preview";
 const ENCODER: &str = "encoder";
+const LANGUAGE: &str = "language";
+const LANGUAGES: [&str; 3] = ["system", "en", "pt"];
+
+/// UI language setting: index in [`LANGUAGES`] (default: system).
+pub fn language_setting() -> i32 {
+    setting_value(LANGUAGE).and_then(|v| LANGUAGES.iter().position(|l| *l == v)).unwrap_or(0) as i32
+}
+
+pub fn save_language(i: i32) {
+    save_setting_value(LANGUAGE, LANGUAGES.get(i as usize).unwrap_or(&LANGUAGES[0]));
+}
 
 fn encoder_key(e: Encoder) -> &'static str {
     match e {

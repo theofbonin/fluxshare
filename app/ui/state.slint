@@ -54,6 +54,7 @@ export global UiState {
     in-out property <bool> manual-window-audio;
     in-out property <int> encoder: 3;              // 0 = VP8, 1 = H.264, 2 = NVIDIA H.264, 3 = Auto (saved setting)
     in-out property <bool> nvenc-available;        // show the NVIDIA choice
+    in-out property <int> language: 0;             // 0 = system, 1 = English, 2 = Português (saved setting)
 
     // updates (src/update.rs)
     in-out property <string> update-version;       // newer release, "" = none
@@ -83,6 +84,7 @@ export global UiState {
     callback set-quality(int);
     callback set-manual-window-audio(bool);
     callback set-encoder(int);
+    callback set-language(int);
     callback watch-visibility(bool);               // invoked from Rust while watching
     callback logout();
     callback set-preview(bool);

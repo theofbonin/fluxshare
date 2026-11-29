@@ -63,7 +63,7 @@ pub fn encoder_name(e: media::Encoder) -> &'static str {
         media::Encoder::Vp8 => "VP8",
         media::Encoder::H264 => "H.264",
         media::Encoder::Nvenc => "NVIDIA H.264",
-        media::Encoder::Auto => "Auto",
+        media::Encoder::Auto => crate::i18n::tr!("Auto"),
     }
 }
 

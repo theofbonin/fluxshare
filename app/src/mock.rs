@@ -6,6 +6,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::backend::{encoder_status, AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
+use crate::i18n::tr;
 
 const ME: &str = "me";
 
@@ -133,7 +134,7 @@ impl State {
             }
             UiCommand::PasswordLogin { email, password } => {
                 if password == "wrong" {
-                    self.ui.send(Ev::LoginError("Invalid email or password.".into()));
+                    self.ui.send(Ev::LoginError(tr!("Invalid email or password.").into()));
                 } else if email.contains("mfa") {
                     self.user = email;
                     self.ui.send(Ev::MfaRequired);
@@ -148,7 +149,7 @@ impl State {
                     self.user = self.user.split('@').next().unwrap_or("you").to_string();
                     self.login();
                 } else {
-                    self.ui.send(Ev::LoginError("Invalid code.".into()));
+                    self.ui.send(Ev::LoginError(tr!("Invalid code.").into()));
                 }
             }
             UiCommand::SelectGuild(id) => {
@@ -163,7 +164,7 @@ impl State {
                     c.name.to_string()
                 });
                 let Some(channel_name) = name else {
-                    self.ui.send(Ev::Error("Unknown channel.".into()));
+                    self.ui.send(Ev::Error(tr!("Unknown channel.").into()));
                     return;
                 };
                 self.stop_watch();
@@ -217,7 +218,7 @@ impl State {
                     .find(|m| m.id == user_id && m.live)
                     .map(|m| m.name.clone());
                 let Some(name) = name else {
-                    self.ui.send(Ev::Error("That user is not streaming.".into()));
+                    self.ui.send(Ev::Error(tr!("That user is not streaming.").into()));
                     return;
                 };
                 self.stop_watch();
@@ -283,7 +284,7 @@ impl State {
         let (w, h, fps) = self.quality.params();
         let mut status = format!("{w}×{h} · {fps} fps");
         if let Some(a) = audio {
-            status += &format!(" · Audio: {a}");
+            status += &format!(" · {}", tr!("Audio: {}", a));
         }
         let used = self.encoder.resolve(w, h);
         status += &format!(" · {}", encoder_status(self.encoder, used));

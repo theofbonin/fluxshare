@@ -1435,6 +1435,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
+ "sys-locale",
  "tokio",
  "tracing",
  "tracing-subscriber",

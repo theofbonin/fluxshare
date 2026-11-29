@@ -8,7 +8,7 @@ import { MainArea } from "main_area.slint";
 export { UiState }
 
 export component AppWindow inherits Window {
-    title: "FluxShare";
+    title: "FluxShare"; // no-tr
     preferred-width: 1040px;
     preferred-height: 680px;
     min-width: 640px;
@@ -60,13 +60,13 @@ export component AppWindow inherits Window {
                             padding: 20px;
                             spacing: 12px;
                             Text {
-                                text: root.pending-confirmation == ConfirmationAction.logout ? "Log out of FluxShare?" : "Leave the voice channel?";
+                                text: root.pending-confirmation == ConfirmationAction.logout ? @tr("Log out of FluxShare?") : @tr("Leave the voice channel?");
                                 color: Theme.text;
                                 font-weight: 700;
                                 font-size: 18px;
                             }
                             Text {
-                                text: root.pending-confirmation == ConfirmationAction.logout ? "You’ll need to sign in again to use FluxShare." : "You’ll disconnect from this call.";
+                                text: root.pending-confirmation == ConfirmationAction.logout ? @tr("You’ll need to sign in again to use FluxShare.") : @tr("You’ll disconnect from this call.");
                                 color: Theme.muted;
                                 wrap: word-wrap;
                             }
@@ -74,7 +74,7 @@ export component AppWindow inherits Window {
                                 alignment: end;
                                 spacing: 8px;
                                 cancel := Button {
-                                    text: "Cancel";
+                                    text: @tr("Cancel");
                                     primary: true;
                                     clicked => {
                                         confirmation.close();
@@ -82,7 +82,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 Button {
-                                    text: root.pending-confirmation == ConfirmationAction.logout ? "Log out" : "Leave channel";
+                                    text: root.pending-confirmation == ConfirmationAction.logout ? @tr("Log out") : @tr("Leave channel");
                                     clicked => {
                                         confirmation.close();
                                         if (root.pending-confirmation == ConfirmationAction.logout) {

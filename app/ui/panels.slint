@@ -61,7 +61,7 @@ component AddServerIcon inherits Rectangle {
     border-color: UiState.add-server-open ? Theme.highlight : Theme.border;
     background: ta.has-hover || UiState.add-server-open ? Theme.selected : Theme.surface;
     accessible-role: button;
-    accessible-label: "Create or join a server";
+    accessible-label: @tr("Create or join a server");
     accessible-action-default => { UiState.add-server-open = true; }
     Text {
         text: "+";
@@ -111,12 +111,12 @@ component MemberRow inherits Rectangle {
         if m.live: VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 32px;
+                width: max(32px, live-text.preferred-width + 8px);
                 height: 15px;
                 border-radius: 3px;
                 background: Theme.live;
-                Text {
-                    text: "LIVE";
+                live-text := Text {
+                    text: @tr("LIVE");
                     font-size: 9px;
                     font-weight: 700;
                     color: white;
@@ -181,7 +181,7 @@ component VoicePanel inherits Rectangle {
                 spacing: 4px;
                 horizontal-stretch: 1;
                 Text {
-                    text: "● Voice connected";
+                    text: @tr("● Voice connected");
                     font-weight: 600;
                     color: Theme.ok;
                     font-size: 12px;
@@ -195,36 +195,36 @@ component VoicePanel inherits Rectangle {
             }
             IconButton {
                 icon: @image-url("icons/leave-call.svg");
-                label: "Leave voice channel";
+                label: @tr("Leave voice channel");
                 clicked => { UiState.pending-confirmation = ConfirmationAction.leave-channel; }
             }
         }
         if !UiState.sharing: VerticalLayout {
             spacing: 6px;
             Button {
-                text: "Share screen";
+                text: @tr("Share screen");
                 clicked => { UiState.share-screen(); }
             }
             Button {
-                text: "Share window";
+                text: @tr("Share window");
                 clicked => { UiState.share-window(); }
             }
         }
         if UiState.sharing: VerticalLayout {
             spacing: 6px;
             Text {
-                text: "● Sharing · " + UiState.share-status;
+                text: @tr("● Sharing · {}", UiState.share-status);
                 color: Theme.live;
                 font-size: 12px;
                 overflow: elide;
             }
             CheckBox {
-                text: "Preview";
+                text: @tr("Preview");
                 checked <=> UiState.preview;
                 toggled => { UiState.set-preview(self.checked); }
             }
             Button {
-                text: "Stop sharing";
+                text: @tr("Stop sharing");
                 clicked => { UiState.stop-share(); }
             }
         }
@@ -242,7 +242,7 @@ export component ChannelPanel inherits Rectangle {
                 padding-left: 12px;
                 padding-right: 12px;
                 Text {
-                    text: UiState.selected-guild-name == "" ? "Servers" : UiState.selected-guild-name;
+                    text: UiState.selected-guild-name == "" ? @tr("Servers") : UiState.selected-guild-name;
                     font-size: 16px;
                     color: Theme.text;
                     font-weight: 600;
@@ -263,7 +263,7 @@ export component ChannelPanel inherits Rectangle {
                 spacing: 2px;
                 alignment: start;
                 Text {
-                    text: "Voice channels";
+                    text: @tr("Voice channels");
                     color: Theme.muted;
                     font-size: 12px;
                     font-weight: 600;
@@ -271,7 +271,7 @@ export component ChannelPanel inherits Rectangle {
                     vertical-alignment: center;
                 }
                 if UiState.channels.length == 0: Text {
-                    text: "No voice channels";
+                    text: @tr("No voice channels");
                     color: Theme.muted;
                     font-size: 12px;
                 }
@@ -301,7 +301,7 @@ export component ChannelPanel inherits Rectangle {
             accessible-label: update-text.text;
             accessible-action-default => { UiState.install-update(); }
             update-text := Text {
-                text: UiState.update-status != "" ? UiState.update-status : "Update to v" + UiState.update-version;
+                text: UiState.update-status != "" ? UiState.update-status : @tr("Update to v{}", UiState.update-version);
                 color: Theme.highlight;
                 font-size: 12px;
                 overflow: elide;
@@ -326,7 +326,7 @@ export component ChannelPanel inherits Rectangle {
                 }
                 IconButton {
                     icon: @image-url("icons/settings.svg");
-                    label: "Settings";
+                    label: @tr("Settings");
                     clicked => { UiState.settings-open = !UiState.settings-open; }
                 }
             }

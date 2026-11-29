@@ -47,7 +47,7 @@ component AudioPicker inherits Card {
         padding: 16px;
         spacing: 6px;
         Text {
-            text: "Include audio from";
+            text: @tr("Include audio from");
             color: Theme.text;
             font-weight: 600;
         }
@@ -62,15 +62,15 @@ component AudioPicker inherits Card {
             }
         }
         PickRow {
-            text: "All apps";
+            text: @tr("All apps");
             clicked => { UiState.pick-audio(-2); }
         }
         PickRow {
-            text: "No audio";
+            text: @tr("No audio");
             clicked => { UiState.pick-audio(-1); }
         }
         Button {
-            text: "Cancel";
+            text: @tr("Cancel");
             clicked => { UiState.cancel-audio-pick(); }
         }
     }
@@ -97,7 +97,7 @@ component SourcePicker inherits Card {
             }
         }
         Button {
-            text: "Cancel";
+            text: @tr("Cancel");
             clicked => { UiState.cancel-source-pick(); }
         }
     }
@@ -145,24 +145,24 @@ component AddServerView inherits Card {
         padding: 16px;
         spacing: 10px;
         Text {
-            text: "Create or join a server";
+            text: @tr("Create or join a server");
             color: Theme.text;
             font-size: 16px;
             font-weight: 600;
         }
         Text {
-            text: "FluxShare can't create or join servers. Do that in the official Fluxer app or on the website, and the server will show up here automatically.";
+            text: @tr("FluxShare can't create or join servers. Do that in the official Fluxer app or on the website, and the server will show up here automatically.");
             color: Theme.muted;
             wrap: word-wrap;
         }
         HorizontalLayout {
             spacing: 6px;
             Button {
-                text: "Close";
+                text: @tr("Close");
                 clicked => { UiState.add-server-open = false; }
             }
             Button {
-                text: "Open Fluxer in browser";
+                text: @tr("Open Fluxer in browser");
                 primary: true;
                 clicked => { UiState.open-web-app(); }
             }
@@ -179,19 +179,19 @@ component SettingsView inherits Card {
             padding: 16px;
             spacing: 10px;
             Text {
-                text: "Settings";
+                text: @tr("Settings");
                 color: Theme.text;
                 font-size: 16px;
                 font-weight: 600;
             }
             Text {
-                text: "Stream quality";
+                text: @tr("Stream quality");
                 color: Theme.muted;
                 font-size: 12px;
             }
             HorizontalLayout {
                 spacing: 6px;
-                for q[i] in ["720p30", "1080p30", "1080p60"]: Button {
+                for q[i] in ["720p30", "1080p30", "1080p60"]: Button { // no-tr
                     text: q;
                     primary: UiState.quality == i;
                     clicked => {
@@ -201,13 +201,13 @@ component SettingsView inherits Card {
                 }
             }
             Text {
-                text: "Encoder";
+                text: @tr("Encoder");
                 color: Theme.muted;
                 font-size: 12px;
             }
             ChoiceRow {
-                title: "Auto";
-                note: "Picks the most stable encoder for your PC and quality.";
+                title: @tr("Auto");
+                note: @tr("Picks the most stable encoder for your PC and quality.");
                 selected: UiState.encoder == 3;
                 clicked => {
                     UiState.encoder = 3;
@@ -215,8 +215,8 @@ component SettingsView inherits Card {
                 }
             }
             ChoiceRow {
-                title: "VP8";
-                note: "Works with every viewer. Uses the most CPU and memory.";
+                title: "VP8"; // no-tr
+                note: @tr("Works with every viewer. Uses the most CPU and memory.");
                 selected: UiState.encoder == 0;
                 clicked => {
                     UiState.encoder = 0;
@@ -224,8 +224,8 @@ component SettingsView inherits Card {
                 }
             }
             ChoiceRow {
-                title: "H.264";
-                note: "About a third less CPU and memory than VP8. Falls back to VP8 if a viewer can’t play it.";
+                title: "H.264"; // no-tr
+                note: @tr("About a third less CPU and memory than VP8. Falls back to VP8 if a viewer can’t play it.");
                 selected: UiState.encoder == 1;
                 clicked => {
                     UiState.encoder = 1;
@@ -233,8 +233,8 @@ component SettingsView inherits Card {
                 }
             }
             if UiState.nvenc-available: ChoiceRow {
-                title: "H.264 on the NVIDIA GPU";
-                note: "Lowest CPU use. Takes about 170 MB more memory while sharing.";
+                title: @tr("H.264 on the NVIDIA GPU");
+                note: @tr("Lowest CPU use. Takes about 170 MB more memory while sharing.");
                 selected: UiState.encoder == 2;
                 clicked => {
                     UiState.encoder = 2;
@@ -242,12 +242,28 @@ component SettingsView inherits Card {
                 }
             }
             CheckBox {
-                text: "Choose window audio manually";
+                text: @tr("Choose window audio manually");
                 checked <=> UiState.manual-window-audio;
                 toggled => { UiState.set-manual-window-audio(self.checked); }
             }
             Text {
-                text: "Signed in as " + UiState.user-name;
+                text: @tr("Language");
+                color: Theme.muted;
+                font-size: 12px;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for l[i] in [@tr("System"), "English", "Português"]: Button { // no-tr
+                    text: l;
+                    primary: UiState.language == i;
+                    clicked => {
+                        UiState.language = i;
+                        UiState.set-language(i);
+                    }
+                }
+            }
+            Text {
+                text: @tr("Signed in as {}", UiState.user-name);
                 color: Theme.muted;
                 font-size: 12px;
                 overflow: elide;
@@ -255,11 +271,11 @@ component SettingsView inherits Card {
             HorizontalLayout {
                 spacing: 6px;
                 Button {
-                    text: "Log out";
+                    text: @tr("Log out");
                     clicked => { UiState.pending-confirmation = ConfirmationAction.logout; }
                 }
                 Button {
-                    text: "Done";
+                    text: @tr("Done");
                     primary: true;
                     clicked => { UiState.settings-open = false; }
                 }
@@ -298,13 +314,13 @@ component VideoView inherits VerticalLayout {
                 horizontal-stretch: 1;
             }
             if root.width >= 400px: Text {
-                text: "Volume";
+                text: @tr("Volume");
                 color: Theme.muted;
                 font-size: 12px;
                 vertical-alignment: center;
             }
             Slider {
-                accessible-label: "Volume";
+                accessible-label: @tr("Volume");
                 width: 84px;
                 minimum: 0;
                 maximum: 100;
@@ -312,11 +328,11 @@ component VideoView inherits VerticalLayout {
                 changed(v) => { UiState.volume-changed(v); }
             }
             Button {
-                text: UiState.fullscreen ? "Exit fullscreen" : "Fullscreen";
+                text: UiState.fullscreen ? @tr("Exit fullscreen") : @tr("Fullscreen");
                 clicked => { UiState.toggle-fullscreen(); }
             }
             Button {
-                text: "Close";
+                text: @tr("Close");
                 clicked => { UiState.close-watch(); }
             }
         }
@@ -334,7 +350,7 @@ export component MainArea inherits Rectangle {
             HorizontalLayout {
                 spacing: 8px;
                 Text {
-                    text: "Stream workspace";
+                    text: @tr("Stream workspace");
                     color: Theme.text;
                     font-weight: 700;
                     font-size: 18px;
@@ -342,7 +358,7 @@ export component MainArea inherits Rectangle {
                     horizontal-stretch: 1;
                 }
                 if UiState.current-channel != "": Text {
-                    text: UiState.sharing ? "● Live" : "● Connected";
+                    text: UiState.sharing ? @tr("● Live") : @tr("● Connected");
                     color: UiState.sharing ? Theme.error : Theme.ok;
                     font-size: 12px;
                     vertical-alignment: center;
@@ -397,26 +413,26 @@ export component MainArea inherits Rectangle {
                                 }
                             }
                             Text {
-                                text: UiState.current-channel == "" ? "Join a voice channel" : UiState.sharing ? "You’re sharing live" : UiState.current-channel-name;
+                                text: UiState.current-channel == "" ? @tr("Join a voice channel") : UiState.sharing ? @tr("You’re sharing live") : UiState.current-channel-name;
                                 color: Theme.text;
                                 font-size: 24px;
                                 font-weight: 700;
                                 overflow: elide;
                             }
                             Text {
-                                text: UiState.current-channel == "" ? "Choose a channel from the sidebar to share your screen or watch a live stream." : UiState.sharing ? "You can stop sharing from the voice controls in the sidebar." : "Start sharing below, or select a live member in the sidebar to watch their stream.";
+                                text: UiState.current-channel == "" ? @tr("Choose a channel from the sidebar to share your screen or watch a live stream.") : UiState.sharing ? @tr("You can stop sharing from the voice controls in the sidebar.") : @tr("Start sharing below, or select a live member in the sidebar to watch their stream.");
                                 color: Theme.muted;
                                 wrap: word-wrap;
                             }
                             if UiState.current-channel != "" && !UiState.sharing: HorizontalLayout {
                                 spacing: 8px;
                                 Button {
-                                    text: "Share screen";
+                                    text: @tr("Share screen");
                                     primary: true;
                                     clicked => { UiState.share-screen(); }
                                 }
                                 Button {
-                                    text: "Share window";
+                                    text: @tr("Share window");
                                     clicked => { UiState.share-window(); }
                                 }
                             }

@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod i18n;
 mod mock;
 mod real;
 mod ui;
@@ -21,6 +22,9 @@ fn main() -> anyhow::Result<()> {
     let demo = has("--mock-demo");
 
     let app = ui::AppWindow::new()?;
+    let language = real::language_setting();
+    i18n::apply(language); // after the window exists (slint), before any text is shown
+    app.global::<ui::UiState>().set_language(language);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     ui::install(&app, tx.clone());
     app.global::<ui::UiState>().set_manual_window_audio(real::manual_window_audio());

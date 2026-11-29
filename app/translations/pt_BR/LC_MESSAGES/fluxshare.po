@@ -1,0 +1,214 @@
+# FluxShare: Brazilian Portuguese translation of the .slint UI text (bundled by app/build.rs).
+# Rust-made text is translated in app/src/i18n.rs. See CLAUDE.md, "Translations".
+msgid ""
+msgstr ""
+"Project-Id-Version: FluxShare\n"
+"Language: pt_BR\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "Log out of FluxShare?"
+msgstr "Sair do FluxShare?"
+
+msgid "Leave the voice channel?"
+msgstr "Sair do canal de voz?"
+
+msgid "You’ll need to sign in again to use FluxShare."
+msgstr "Você vai precisar entrar de novo para usar o FluxShare."
+
+msgid "You’ll disconnect from this call."
+msgstr "Você vai se desconectar desta chamada."
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Log out"
+msgstr "Sair"
+
+msgid "Leave channel"
+msgstr "Sair do canal"
+
+msgid "Sign in to your Fluxer account"
+msgstr "Entre na sua conta Fluxer"
+
+msgid "Log in with browser"
+msgstr "Entrar pelo navegador"
+
+msgid "or with email"
+msgstr "ou com e-mail"
+
+msgid "Email"
+msgstr "E-mail"
+
+msgid "Password"
+msgstr "Senha"
+
+msgid "Logging in…"
+msgstr "Entrando…"
+
+msgid "Log in"
+msgstr "Entrar"
+
+msgid "Create account"
+msgstr "Criar conta"
+
+msgid "Create a Fluxer account in your browser"
+msgstr "Criar uma conta Fluxer no navegador"
+
+msgid "Finish logging in in your browser.\nCheck that it shows this code:"
+msgstr "Termine de entrar no navegador.\nConfira se ele mostra este código:"
+
+msgid "Copy code"
+msgstr "Copiar código"
+
+msgid "Copied"
+msgstr "Copiado"
+
+msgid "Waiting for browser…"
+msgstr "Aguardando o navegador…"
+
+msgid "Enter your authenticator code or a backup code."
+msgstr "Digite o código do autenticador ou um código de backup."
+
+msgid "Code"
+msgstr "Código"
+
+msgid "Verify"
+msgstr "Verificar"
+
+msgid "Back"
+msgstr "Voltar"
+
+msgid "Include audio from"
+msgstr "Incluir áudio de"
+
+msgid "All apps"
+msgstr "Todos os apps"
+
+msgid "No audio"
+msgstr "Sem áudio"
+
+msgid "Create or join a server"
+msgstr "Criar ou entrar em um servidor"
+
+msgid "FluxShare can't create or join servers. Do that in the official Fluxer app or on the website, and the server will show up here automatically."
+msgstr "O FluxShare não cria nem entra em servidores. Faça isso no app oficial do Fluxer ou no site, e o servidor vai aparecer aqui automaticamente."
+
+msgid "Close"
+msgstr "Fechar"
+
+msgid "Open Fluxer in browser"
+msgstr "Abrir o Fluxer no navegador"
+
+msgid "Settings"
+msgstr "Configurações"
+
+msgid "Stream quality"
+msgstr "Qualidade da transmissão"
+
+msgid "Encoder"
+msgstr "Codificador"
+
+msgid "Auto"
+msgstr "Automático"
+
+msgid "Picks the most stable encoder for your PC and quality."
+msgstr "Escolhe o codificador mais estável para o seu PC e a qualidade."
+
+msgid "Works with every viewer. Uses the most CPU and memory."
+msgstr "Funciona para todos os espectadores. Usa mais CPU e memória."
+
+msgid "About a third less CPU and memory than VP8. Falls back to VP8 if a viewer can’t play it."
+msgstr "Cerca de um terço menos CPU e memória que o VP8. Volta para o VP8 se alguém não conseguir assistir."
+
+msgid "H.264 on the NVIDIA GPU"
+msgstr "H.264 na GPU NVIDIA"
+
+msgid "Lowest CPU use. Takes about 170 MB more memory while sharing."
+msgstr "Menor uso de CPU. Usa cerca de 170 MB a mais de memória durante a transmissão."
+
+msgid "Choose window audio manually"
+msgstr "Escolher o áudio da janela manualmente"
+
+msgid "Language"
+msgstr "Idioma"
+
+msgid "System"
+msgstr "Sistema"
+
+msgid "Signed in as {}"
+msgstr "Conectado como {}"
+
+msgid "Done"
+msgstr "Pronto"
+
+msgid "Volume"
+msgstr "Volume"
+
+msgid "Exit fullscreen"
+msgstr "Sair da tela cheia"
+
+msgid "Fullscreen"
+msgstr "Tela cheia"
+
+msgid "Stream workspace"
+msgstr "Área de transmissão"
+
+msgid "● Live"
+msgstr "● Ao vivo"
+
+msgid "● Connected"
+msgstr "● Conectado"
+
+msgid "Join a voice channel"
+msgstr "Entre em um canal de voz"
+
+msgid "You’re sharing live"
+msgstr "Você está transmitindo ao vivo"
+
+msgid "Choose a channel from the sidebar to share your screen or watch a live stream."
+msgstr "Escolha um canal na barra lateral para compartilhar sua tela ou assistir a uma transmissão ao vivo."
+
+msgid "You can stop sharing from the voice controls in the sidebar."
+msgstr "Você pode parar de compartilhar pelos controles de voz na barra lateral."
+
+msgid "Start sharing below, or select a live member in the sidebar to watch their stream."
+msgstr "Comece a compartilhar abaixo ou selecione alguém ao vivo na barra lateral para assistir."
+
+msgid "Share screen"
+msgstr "Compartilhar tela"
+
+msgid "Share window"
+msgstr "Compartilhar janela"
+
+msgid "LIVE"
+msgstr "AO VIVO"
+
+msgid "● Voice connected"
+msgstr "● Voz conectada"
+
+msgid "Leave voice channel"
+msgstr "Sair do canal de voz"
+
+msgid "● Sharing · {}"
+msgstr "● Transmitindo · {}"
+
+msgid "Preview"
+msgstr "Prévia"
+
+msgid "Stop sharing"
+msgstr "Parar de compartilhar"
+
+msgid "Servers"
+msgstr "Servidores"
+
+msgid "Voice channels"
+msgstr "Canais de voz"
+
+msgid "No voice channels"
+msgstr "Nenhum canal de voz"
+
+msgid "Update to v{}"
+msgstr "Atualizar para v{}"
