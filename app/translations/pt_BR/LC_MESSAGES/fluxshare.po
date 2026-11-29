@@ -132,6 +132,12 @@ msgstr "Menor uso de CPU. Usa cerca de 170 MB a mais de memória durante a trans
 msgid "Choose window audio manually"
 msgstr "Escolher o áudio da janela manualmente"
 
+msgid "Hardware video decoding"
+msgstr "Decodificação de vídeo por hardware"
+
+msgid "Less CPU while watching, but about 100 MB more memory. Applies to the next stream you open."
+msgstr "Menos CPU ao assistir, mas cerca de 100 MB a mais de memória. Vale a partir da próxima transmissão que você abrir."
+
 msgid "Language"
 msgstr "Idioma"
 

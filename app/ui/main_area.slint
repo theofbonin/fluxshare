@@ -246,6 +246,17 @@ component SettingsView inherits Card {
                 checked <=> UiState.manual-window-audio;
                 toggled => { UiState.set-manual-window-audio(self.checked); }
             }
+            if UiState.hw-decode-available: CheckBox {
+                text: @tr("Hardware video decoding");
+                checked <=> UiState.hw-decode;
+                toggled => { UiState.set-hw-decode(self.checked); }
+            }
+            if UiState.hw-decode-available: Text {
+                text: @tr("Less CPU while watching, but about 100 MB more memory. Applies to the next stream you open.");
+                color: Theme.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
             Text {
                 text: @tr("Language");
                 color: Theme.muted;

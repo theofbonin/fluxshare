@@ -112,6 +112,11 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     on!(on_set_quality, (i), |app, s| Some(UiCommand::SetQuality(Quality::from_index(i))));
     on!(on_set_manual_window_audio, (on), |app, s| Some(UiCommand::SetManualWindowAudio(on)));
     on!(on_set_encoder, (i), |app, s| Some(UiCommand::SetEncoder(encoder_from_index(i))));
+    on!(on_set_hw_decode, (on), |app, s| {
+        media::set_hw_decode(on);
+        crate::real::save_hw_decode(on);
+        None
+    });
     on!(on_set_language, (i), |app, s| {
         crate::i18n::apply(i);
         crate::real::save_language(i);

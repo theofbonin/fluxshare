@@ -9,6 +9,9 @@ H.264, or H.264 on an NVIDIA GPU on Linux), manual window-audio picker, and an o
 your own stream. Auto = VP8 at 720p; at 1080p the NVIDIA encoder when there is one, else VP8. The
 status line shows what is really used (e.g. "Auto → VP8"). If H.264/NVIDIA stops producing frames
 mid-share, the stream is republished in VP8 within a few seconds.
+"Hardware video decoding" (off by default) decodes watched streams on the GPU (Linux: NVIDIA
+NVDEC; Windows: Media Foundation/DXVA, H.264): less CPU, ~100 MB more RAM while watching, automatic
+fallback to software decoding. See `docs/gpu-decoding.md`.
 
 Language: English or Brazilian Portuguese, following the system language; change it in Settings.
 
@@ -62,7 +65,8 @@ cargo build --release -p fluxshare     # target/release/fluxshare
 
 Optional NVIDIA encoder (Linux): put just the CUDA headers in `~/.local/cuda/include` (or set
 `CUDA_HOME`) before building. It is loaded only while sharing with that encoder selected; without
-the headers the option is simply hidden. See `crates/media/README.md`.
+the headers the option is simply hidden. The same headers enable NVIDIA hardware decoding. See
+`crates/media/README.md`.
 
 ## Run
 

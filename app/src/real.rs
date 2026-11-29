@@ -1237,6 +1237,7 @@ fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
 // ---- settings: ~/.config/fluxshare/settings ----
 
 const MANUAL_WINDOW_AUDIO: &str = "manual_window_audio";
+const HW_DECODE: &str = "hw_decode";
 const PREVIEW: &str = "preview";
 const ENCODER: &str = "encoder";
 const LANGUAGE: &str = "language";
@@ -1277,6 +1278,15 @@ pub fn manual_window_audio() -> bool {
 
 fn save_manual_window_audio(on: bool) {
     save_setting(MANUAL_WINDOW_AUDIO, on);
+}
+
+/// "Hardware video decoding" setting (default: off).
+pub fn hw_decode_setting() -> bool {
+    setting(HW_DECODE)
+}
+
+pub fn save_hw_decode(on: bool) {
+    save_setting(HW_DECODE, on);
 }
 
 /// "Preview" of our own share (default: off).

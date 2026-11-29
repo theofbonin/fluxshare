@@ -30,6 +30,9 @@ fn main() -> anyhow::Result<()> {
     app.global::<ui::UiState>().set_manual_window_audio(real::manual_window_audio());
     app.global::<ui::UiState>().set_preview(real::preview_enabled());
     app.global::<ui::UiState>().set_nvenc_available(media::nvenc_available());
+    app.global::<ui::UiState>().set_hw_decode_available(media::hw_decode_available());
+    app.global::<ui::UiState>().set_hw_decode(real::hw_decode_setting());
+    media::set_hw_decode(real::hw_decode_setting());
     app.global::<ui::UiState>().set_encoder(backend::encoder_index(real::encoder_setting()));
     let sink = backend::UiSink::new(app.as_weak());
 
