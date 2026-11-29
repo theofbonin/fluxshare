@@ -10,6 +10,8 @@ your own stream. Auto = VP8 at 720p; at 1080p the NVIDIA encoder when there is o
 status line shows what is really used (e.g. "Auto → VP8"). If H.264/NVIDIA stops producing frames
 mid-share, the stream is republished in VP8 within a few seconds.
 
+Language: English or Brazilian Portuguese, following the system language; change it in Settings.
+
 ## Install
 
 Download from [Releases](https://github.com/theofbonin/fluxshare/releases):
