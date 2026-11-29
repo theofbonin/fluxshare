@@ -29,7 +29,7 @@ Download from [Releases](https://github.com/theofbonin/fluxshare/releases):
 
 ### Updates
 
-FluxShare checks GitHub releases (pre-releases included) shortly after start and every 12 h. When a
+FluxShare checks GitHub releases (pre-releases included) shortly after start and every hour. When a
 newer one exists, an *Update to vX.Y.Z* button appears above your name. It downloads the build for
 your install type, verifies it against the release's `SHA256SUMS`, installs it and restarts:
 

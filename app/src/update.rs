@@ -1,4 +1,4 @@
-//! In-app updater. Checks GitHub releases ~3 s after startup and every 12 h (one small HTTPS
+//! In-app updater. Checks GitHub releases ~3 s after startup and every hour (one small HTTPS
 //! request, nothing kept afterwards), shows "Update to vX.Y.Z" when a newer release has a build
 //! for this install type, and on click downloads it (streamed to disk), verifies it against the
 //! release's SHA256SUMS and installs it:
@@ -25,7 +25,7 @@ use crate::i18n::tr;
 use crate::ui::{AppWindow, UiState};
 
 const REPO: &str = "theofbonin/fluxshare";
-const CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
+const CHECK_EVERY: Duration = Duration::from_secs(3600);
 const USER_AGENT: &str = concat!("FluxShare/", env!("CARGO_PKG_VERSION"));
 
 static INSTALLING: AtomicBool = AtomicBool::new(false);
