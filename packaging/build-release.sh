@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Builds release artifacts into dist/: Linux tar.gz, .deb, .flatpak bundle, Windows .exe.
-# Needs: cargo, cargo-xwin (Windows cross build), dpkg-deb, flatpak with org.freedesktop.Platform//26.08.
+# Builds release artifacts into dist/: Linux tar.gz, .deb, .flatpak bundle, Windows .exe,
+# and publishes the Flatpak repo on GitHub Pages (see publish-flatpak-repo.sh; NO_PUSH=1 to skip).
+# Needs: cargo, cargo-xwin (Windows cross build), dpkg-deb, flatpak with org.freedesktop.Platform//26.08,
+# the repo signing key in ~/.config/fluxshare-release/gnupg.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -45,20 +47,8 @@ EOF
 dpkg-deb --build --root-owner-group "$D" "$DIST/fluxshare-$VERSION-amd64.deb" >/dev/null
 rm -rf "$D"
 
-# Flatpak bundle (prebuilt binary on org.freedesktop.Platform)
-F=$(mktemp -d)
-flatpak build-init "$F/app" "$APP_ID" org.freedesktop.Sdk//26.08 org.freedesktop.Platform//26.08 2>/dev/null \
-  || flatpak build-init "$F/app" "$APP_ID" org.freedesktop.Platform//26.08 org.freedesktop.Platform//26.08
-install -Dm755 "$BIN" "$F/app/files/bin/fluxshare"
-install -Dm644 "$PKG/$APP_ID.desktop" "$F/app/files/share/applications/$APP_ID.desktop"
-install -Dm644 "$PKG/$APP_ID.svg" "$F/app/files/share/icons/hicolor/scalable/apps/$APP_ID.svg"
-flatpak build-finish "$F/app" --command=fluxshare \
-  --share=network --share=ipc --socket=wayland --socket=fallback-x11 --socket=pulseaudio \
-  --device=dri --filesystem=xdg-run/pipewire-0 >/dev/null
-flatpak build-export "$F/repo" "$F/app" stable >/dev/null
-flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-  "$F/repo" "$DIST/fluxshare-$VERSION-x86_64.flatpak" "$APP_ID" stable
-rm -rf "$F"
+# Flatpak: signed repo on GitHub Pages (pushes gh-pages unless NO_PUSH=1) + bundle that updates from it
+packaging/publish-flatpak-repo.sh "$BIN" "$DIST/fluxshare-$VERSION-x86_64.flatpak"
 
 (cd "$DIST" && sha256sum * > SHA256SUMS)
 ls -la "$DIST"

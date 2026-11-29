@@ -14,7 +14,8 @@ Download from [Releases](https://github.com/theofbonin/fluxshare/releases/latest
 | System | File | Install |
 |---|---|---|
 | Windows 10/11 | `fluxshare-*-windows-x64.exe` | Just run it (unsigned: *More info → Run anyway*) |
-| Any Linux | `fluxshare-*-x86_64.flatpak` | `flatpak install --user fluxshare-*.flatpak` (needs Flathub for the runtime) |
+| Any Linux (Flatpak, auto-updates) | — | `flatpak install --user https://theofbonin.github.io/fluxshare/io.github.theofbonin.FluxShare.flatpakref` (runtime from Flathub; updates via `flatpak update` / GNOME Software) |
+| Any Linux (offline Flatpak) | `fluxshare-*-x86_64.flatpak` | `flatpak install --user fluxshare-*.flatpak` (also updates from the repo above) |
 | Debian 13 / Ubuntu 24.04+ | `fluxshare-*-amd64.deb` | `sudo apt install ./fluxshare-*.deb` |
 | Other Linux | `fluxshare-*-linux-x64.tar.gz` | Unpack, run `./fluxshare` (needs glibc ≥ 2.39, PipeWire) |
 
@@ -108,6 +109,14 @@ Release builds have no console window. Login token and settings live in `%APPDAT
 `packaging/build-release.sh` builds everything into `dist/` (Linux binary → tar.gz, .deb, Flatpak
 bundle; Windows .exe via `cargo xwin`), then upload with
 `gh release create vX.Y.Z dist/*`.
+
+It also publishes the Flatpak repo (`packaging/publish-flatpak-repo.sh`): the build is exported,
+signed, into an OSTree repo kept in `~/.cache/fluxshare-flatpak/site` (restored from `gh-pages` if
+missing; pruned to the last 3 builds, with static deltas), and that site is force-pushed as a single
+commit to `gh-pages`, served at <https://theofbonin.github.io/fluxshare/>. The signing key lives in
+`~/.config/fluxshare-release/gnupg` (no passphrase, never committed — back it up; losing it means
+users must re-add the repo). `NO_PUSH=1` skips the push; run the script alone to republish a binary:
+`packaging/publish-flatpak-repo.sh [BINARY] [BUNDLE_OUT]`.
 
 ## Known limitations
 
