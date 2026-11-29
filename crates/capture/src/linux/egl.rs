@@ -2,6 +2,10 @@
 //! imports a PipeWire
 //! DMA-BUF as an EGLImage and `glReadPixels` copies it into CPU memory as BGRA.
 //!
+//! PipeWire cycles the same few buffers, so each buffer's import (EGLImage + texture + FBO) is
+//! kept until the buffer is removed. Frames can be scaled down on the GPU (`glBlitFramebuffer`,
+//! linear, halving steps for ratios above 2) before the readback.
+//!
 //! This moves the GPU→CPU readback out of the compositor's main thread (where it happens for
 //! SHM buffers) into our capture thread. libEGL is loaded at runtime, only when a capture starts.
 //!
@@ -52,6 +56,12 @@ const GL_BGRA: u32 = 0x80E1;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_PACK_ROW_LENGTH: u32 = 0x0D02;
 const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+const GL_RENDERBUFFER: u32 = 0x8D41;
+const GL_RGBA8: u32 = 0x8058;
+const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+const GL_LINEAR: u32 = 0x2601;
 
 macro_rules! fns {
     ($($name:ident: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
@@ -98,10 +108,16 @@ fns! {
     glPixelStorei: fn(u32, i32);
     glReadPixels: fn(i32, i32, i32, i32, u32, u32, *mut c_void);
     glGetError: fn() -> u32;
+    glGenRenderbuffers: fn(i32, *mut u32);
+    glDeleteRenderbuffers: fn(i32, *const u32);
+    glBindRenderbuffer: fn(u32, u32);
+    glRenderbufferStorage: fn(u32, u32, i32, i32);
+    glFramebufferRenderbuffer: fn(u32, u32, u32, u32);
+    glBlitFramebuffer: fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
 }
 
 /// One DMA-BUF plane as PipeWire describes it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Plane {
     pub fd: RawFd,
     pub offset: u32,
@@ -112,10 +128,39 @@ pub(crate) struct Egl {
     f: Fns,
     dpy: EGLDisplay,
     ctx: EGLContext,
-    tex: u32,
-    fbo: u32,
+    /// Imported buffers by caller id (the `pw_buffer` address).
+    imports: Vec<(usize, Import)>,
+    /// Downscale targets, largest first; the last one has the output size.
+    stages: Vec<Target>,
     _gbm: Gbm,
     _lib: libloading::Library,
+}
+
+/// What an import was made from; a buffer with other values is imported again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    planes: [Plane; 4],
+    n: usize,
+    w: u32,
+    h: u32,
+    fourcc: u32,
+    modifier: u64,
+}
+
+/// One imported DMA-BUF: EGLImage bound to a texture, attached to a framebuffer.
+struct Import {
+    key: Key,
+    img: EGLImage,
+    tex: u32,
+    fbo: u32,
+}
+
+/// A renderbuffer (with its framebuffer) that frames are scaled into.
+struct Target {
+    w: u32,
+    h: u32,
+    rb: u32,
+    fbo: u32,
 }
 
 /// A GBM device on a DRM render node (the native display for EGL).
@@ -264,8 +309,8 @@ impl Egl {
                 f,
                 dpy,
                 ctx: std::ptr::null_mut(),
-                tex: 0,
-                fbo: 0,
+                imports: Vec::new(),
+                stages: Vec::new(),
                 _gbm: gbm,
                 _lib: lib,
             };
@@ -295,11 +340,6 @@ impl Egl {
                 (f.eglMakeCurrent)(dpy, std::ptr::null_mut(), std::ptr::null_mut(), egl.ctx) != 0,
                 "eglMakeCurrent failed"
             );
-            (f.glGenTextures)(1, &mut egl.tex);
-            (f.glBindTexture)(GL_TEXTURE_2D, egl.tex);
-            (f.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            (f.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            (f.glGenFramebuffers)(1, &mut egl.fbo);
             tracing::debug!("EGL {major}.{minor} ready for DMA-BUF import");
             Ok(egl)
         }
@@ -345,15 +385,18 @@ impl Egl {
         }
     }
 
-    /// Import a DMA-BUF frame and read it back as BGRA into `dst` (rows `dst_stride` bytes apart).
+    /// Read buffer `id` (planes as given) back as BGRA into `dst` (rows `dst_stride` bytes
+    /// apart), scaled to `dw`x`dh` on the GPU if that differs from `w`x`h`. The import is reused
+    /// while `id` comes with the same planes; call `forget` when the buffer goes away.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read(
         &mut self,
+        id: usize,
         planes: &[Plane],
-        w: u32,
-        h: u32,
+        (w, h): (u32, u32),
         fourcc: u32,
         modifier: u64,
+        (dw, dh): (u32, u32),
         dst: &mut [u8],
         dst_stride: u32,
     ) -> Result<()> {
@@ -362,38 +405,128 @@ impl Egl {
             "bad plane count {}",
             planes.len()
         );
+        ensure!(dw > 0 && dh > 0 && dw <= w && dh <= h, "bad output size");
         ensure!(
-            dst_stride.is_multiple_of(4) && dst_stride >= w * 4,
+            dst_stride.is_multiple_of(4) && dst_stride >= dw * 4,
             "bad stride"
         );
         ensure!(
-            dst.len() >= dst_stride as usize * (h as usize - 1) + w as usize * 4,
+            dst.len() >= dst_stride as usize * (dh as usize - 1) + dw as usize * 4,
             "short buffer"
         );
-        let mut attrs = Vec::with_capacity(7 + planes.len() * 10);
-        attrs.extend_from_slice(&[
+        let mut key = Key {
+            planes: [Plane { fd: -1, offset: 0, stride: 0 }; 4],
+            n: planes.len(),
+            w,
+            h,
+            fourcc,
+            modifier,
+        };
+        key.planes[..planes.len()].copy_from_slice(planes);
+        let i = match self.imports.iter().position(|(i, _)| *i == id) {
+            Some(i) if self.imports[i].1.key == key => i,
+            found => {
+                if let Some(i) = found {
+                    let (_, old) = self.imports.swap_remove(i);
+                    self.destroy(old);
+                }
+                let imp = self.import(key)?;
+                self.imports.push((id, imp));
+                self.imports.len() - 1
+            }
+        };
+        let src = self.imports[i].1.fbo;
+        // SAFETY: GL calls on objects we own, with this context current; `dst` was checked to
+        // hold the whole `dw`x`dh` image at `dst_stride`.
+        unsafe {
+            let read_fbo = if (dw, dh) == (w, h) {
+                src
+            } else {
+                self.ensure_stages((w, h), (dw, dh));
+                let f = &self.f;
+                let (mut from, mut fw, mut fh) = (src, w, h);
+                for t in &self.stages {
+                    (f.glBindFramebuffer)(GL_READ_FRAMEBUFFER, from);
+                    (f.glBindFramebuffer)(GL_DRAW_FRAMEBUFFER, t.fbo);
+                    (f.glBlitFramebuffer)(
+                        0,
+                        0,
+                        fw as i32,
+                        fh as i32,
+                        0,
+                        0,
+                        t.w as i32,
+                        t.h as i32,
+                        GL_COLOR_BUFFER_BIT,
+                        GL_LINEAR,
+                    );
+                    (from, fw, fh) = (t.fbo, t.w, t.h);
+                }
+                from
+            };
+            let f = &self.f;
+            (f.glBindFramebuffer)(GL_READ_FRAMEBUFFER, read_fbo);
+            (f.glPixelStorei)(GL_PACK_ALIGNMENT, 4);
+            (f.glPixelStorei)(GL_PACK_ROW_LENGTH, (dst_stride / 4) as i32);
+            (f.glReadPixels)(
+                0,
+                0,
+                dw as i32,
+                dh as i32,
+                GL_BGRA,
+                GL_UNSIGNED_BYTE,
+                dst.as_mut_ptr().cast(),
+            );
+            let err = (f.glGetError)();
+            ensure!(err == 0, "GL error {err:#x}");
+        }
+        Ok(())
+    }
+
+    /// Drop the import of buffer `id` (the buffer was removed).
+    pub(crate) fn forget(&mut self, id: usize) {
+        if let Some(i) = self.imports.iter().position(|(i, _)| *i == id) {
+            let (_, imp) = self.imports.swap_remove(i);
+            self.destroy(imp);
+        }
+    }
+
+    /// Drop every import (renegotiation: all buffers are replaced).
+    pub(crate) fn forget_all(&mut self) {
+        for (_, imp) in std::mem::take(&mut self.imports) {
+            self.destroy(imp);
+        }
+    }
+
+    /// Import one DMA-BUF as EGLImage → texture → framebuffer.
+    fn import(&self, k: Key) -> Result<Import> {
+        // 6 + 10 per plane + EGL_NONE.
+        let mut attrs = [EGL_NONE; 47];
+        attrs[..6].copy_from_slice(&[
             EGL_WIDTH,
-            w as i32,
+            k.w as i32,
             EGL_HEIGHT,
-            h as i32,
+            k.h as i32,
             EGL_LINUX_DRM_FOURCC_EXT,
-            fourcc as i32,
+            k.fourcc as i32,
         ]);
-        for (p, a) in planes.iter().zip(PLANE_ATTRS) {
-            attrs.extend_from_slice(&[a[0], p.fd, a[1], p.offset as i32, a[2], p.stride as i32]);
-            if modifier != MOD_INVALID {
-                attrs.extend_from_slice(&[
+        let mut n = 6;
+        for (p, a) in k.planes[..k.n].iter().zip(PLANE_ATTRS) {
+            attrs[n..n + 6].copy_from_slice(&[a[0], p.fd, a[1], p.offset as i32, a[2], p.stride as i32]);
+            n += 6;
+            if k.modifier != MOD_INVALID {
+                attrs[n..n + 4].copy_from_slice(&[
                     a[3],
-                    modifier as u32 as i32,
+                    k.modifier as u32 as i32,
                     a[4],
-                    (modifier >> 32) as u32 as i32,
+                    (k.modifier >> 32) as u32 as i32,
                 ]);
+                n += 4;
             }
         }
-        attrs.push(EGL_NONE);
         let f = &self.f;
-        // SAFETY: attribute list is EGL_NONE-terminated; the fds stay open while the buffer is
-        // dequeued (caller); `dst` was checked to hold the whole image at `dst_stride`.
+        // SAFETY: the attribute list is EGL_NONE-terminated (unused entries are EGL_NONE); the fds
+        // stay open while the buffer exists (caller calls `forget` when it is removed).
         unsafe {
             let img = (f.eglCreateImageKHR)(
                 self.dpy,
@@ -405,50 +538,81 @@ impl Egl {
             if img.is_null() {
                 bail!("eglCreateImage failed: {:#x}", (f.eglGetError)());
             }
-            (f.glBindTexture)(GL_TEXTURE_2D, self.tex);
+            let mut imp = Import { key: k, img, tex: 0, fbo: 0 };
+            (f.glGenTextures)(1, &mut imp.tex);
+            (f.glBindTexture)(GL_TEXTURE_2D, imp.tex);
+            (f.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (f.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             (f.glEGLImageTargetTexture2DOES)(GL_TEXTURE_2D, img);
-            (f.glBindFramebuffer)(GL_FRAMEBUFFER, self.fbo);
-            (f.glFramebufferTexture2D)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                self.tex,
-                0,
-            );
+            (f.glGenFramebuffers)(1, &mut imp.fbo);
+            (f.glBindFramebuffer)(GL_FRAMEBUFFER, imp.fbo);
+            (f.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, imp.tex, 0);
             let status = (f.glCheckFramebufferStatus)(GL_FRAMEBUFFER);
-            if status == GL_FRAMEBUFFER_COMPLETE {
-                (f.glPixelStorei)(GL_PACK_ALIGNMENT, 4);
-                (f.glPixelStorei)(GL_PACK_ROW_LENGTH, (dst_stride / 4) as i32);
-                (f.glReadPixels)(
-                    0,
-                    0,
-                    w as i32,
-                    h as i32,
-                    GL_BGRA,
-                    GL_UNSIGNED_BYTE,
-                    dst.as_mut_ptr().cast(),
-                );
-            }
             let err = (f.glGetError)();
-            (f.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-            (f.eglDestroyImageKHR)(self.dpy, img);
-            ensure!(
-                status == GL_FRAMEBUFFER_COMPLETE,
-                "framebuffer incomplete: {status:#x}"
-            );
-            ensure!(err == 0, "GL error {err:#x}");
+            if status != GL_FRAMEBUFFER_COMPLETE || err != 0 {
+                self.destroy(imp);
+                bail!("framebuffer incomplete: {status:#x}, GL error {err:#x}");
+            }
+            Ok(imp)
         }
-        Ok(())
+    }
+
+    fn destroy(&self, imp: Import) {
+        let f = &self.f;
+        // SAFETY: objects created in `import` with this context.
+        unsafe {
+            (f.glDeleteFramebuffers)(1, &imp.fbo);
+            (f.glDeleteTextures)(1, &imp.tex);
+            (f.eglDestroyImageKHR)(self.dpy, imp.img);
+        }
+    }
+
+    /// Make `stages` scale `src` to `dst`: halve while the ratio is above 2 (a linear blit
+    /// beyond 2:1 skips source pixels), then one step to `dst`.
+    fn ensure_stages(&mut self, src: (u32, u32), dst: (u32, u32)) {
+        let mut sizes = Vec::new();
+        let (mut w, mut h) = src;
+        while w > dst.0 * 2 || h > dst.1 * 2 {
+            (w, h) = ((w / 2).max(dst.0), (h / 2).max(dst.1));
+            sizes.push((w, h));
+        }
+        if sizes.last() != Some(&dst) {
+            sizes.push(dst);
+        }
+        if self.stages.iter().map(|t| (t.w, t.h)).eq(sizes.iter().copied()) {
+            return;
+        }
+        let f = &self.f;
+        // SAFETY: GL calls on objects we own, with this context current.
+        unsafe {
+            for t in self.stages.drain(..) {
+                (f.glDeleteFramebuffers)(1, &t.fbo);
+                (f.glDeleteRenderbuffers)(1, &t.rb);
+            }
+            for (w, h) in sizes {
+                let mut t = Target { w, h, rb: 0, fbo: 0 };
+                (f.glGenRenderbuffers)(1, &mut t.rb);
+                (f.glBindRenderbuffer)(GL_RENDERBUFFER, t.rb);
+                (f.glRenderbufferStorage)(GL_RENDERBUFFER, GL_RGBA8, w as i32, h as i32);
+                (f.glGenFramebuffers)(1, &mut t.fbo);
+                (f.glBindFramebuffer)(GL_FRAMEBUFFER, t.fbo);
+                (f.glFramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, t.rb);
+                self.stages.push(t);
+            }
+        }
     }
 }
 
 impl Drop for Egl {
     fn drop(&mut self) {
+        self.forget_all();
         let f = &self.f;
-        // SAFETY: handles created in `new` on this thread.
+        // SAFETY: handles created on this thread with this context.
         unsafe {
-            (f.glDeleteFramebuffers)(1, &self.fbo);
-            (f.glDeleteTextures)(1, &self.tex);
+            for t in &self.stages {
+                (f.glDeleteFramebuffers)(1, &t.fbo);
+                (f.glDeleteRenderbuffers)(1, &t.rb);
+            }
             (f.eglMakeCurrent)(
                 self.dpy,
                 std::ptr::null_mut(),

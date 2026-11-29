@@ -1,8 +1,8 @@
 //! Manual screen-capture check (needs a click in the portal picker on the first run).
 //!
-//! cargo run -p capture --example capture_test -- <screen|window|node:ID> [out_dir] [secs]
+//! cargo run -p capture --example capture_test -- <screen|window|node:ID> [out_dir] [secs] [fps] [WxH]
 //!
-//! Captures `secs` (default 5) s, prints frame count/size/fps, the buffer type (DmaBuf = no
+//! Captures `secs` (default 5) s at up to `fps` (default 30), optionally scaled to fit `WxH`, prints frame count/size/fps, the buffer type (DmaBuf = no
 //! readback in the compositor, MemFd/MemPtr = SHM), how many frames only moved the cursor, our
 //! CPU time and memory; writes `<out_dir>/frame.ppm` and saves the restore token to
 //! `<out_dir>/restore_token_<kind>`. Run it again: the token is reused and the picker should not
@@ -26,13 +26,21 @@ async fn main() -> anyhow::Result<()> {
         "screen" => SourceKind::Screen,
         "window" => SourceKind::Window,
         _ if node.is_some() => SourceKind::Screen,
-        _ => anyhow::bail!("usage: capture_test <screen|window|node:ID> [out_dir] [secs]"),
+        _ => anyhow::bail!("usage: capture_test <screen|window|node:ID> [out_dir] [secs] [fps] [WxH]"),
     };
     let out = args
         .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("fluxshare-capture-test"));
     let secs: u64 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(5);
+    let fps: u32 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(30);
+    let max_size = match args.next() {
+        Some(s) => {
+            let (w, h) = s.split_once('x').ok_or_else(|| anyhow::anyhow!("size must be WxH"))?;
+            (w.parse()?, h.parse()?)
+        }
+        None => (0, 0),
+    };
     std::fs::create_dir_all(&out)?;
     let token_file = out.join(format!("restore_token_{kind:?}").to_lowercase());
     let token = std::fs::read_to_string(&token_file).ok();
@@ -60,18 +68,33 @@ async fn main() -> anyhow::Result<()> {
 
     struct Stats {
         frames: u32,
+        /// Frames whose content differs from the previous one (sampled rows).
+        changed: u32,
+        hash: u64,
         sizes: Vec<(u32, u32, u32, bool)>,
         ppm: Option<Vec<u8>>,
     }
     let stats = Arc::new(Mutex::new(Stats {
         frames: 0,
+        changed: 0,
+        hash: 0,
         sizes: Vec::new(),
         ppm: None,
     }));
     let s = stats.clone();
-    cap.start(30, move |f| {
+    cap.set_max_size(max_size.0, max_size.1);
+    cap.start(fps, move |f| {
         let mut s = s.lock().unwrap();
         s.frames += 1;
+        let mut hash = std::hash::DefaultHasher::new();
+        for row in f.data.chunks(f.stride as usize).step_by(16) {
+            std::hash::Hash::hash(&row[..(f.width as usize * 4).min(row.len())], &mut hash);
+        }
+        let hash = std::hash::Hasher::finish(&hash);
+        if hash != s.hash {
+            s.changed += 1;
+            s.hash = hash;
+        }
         let key = (f.width, f.height, f.stride, f.bgra);
         if s.sizes.last() != Some(&key) {
             s.sizes.push(key);
@@ -103,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
         s.frames,
         s.frames as f32 / secs
     );
+    println!("{} frames with new content (sampled rows)", s.changed);
     println!("buffer type: {buffer_type}");
     println!(
         "our CPU {:.0} % of one core, VmRSS {} MB (peak {} MB)",

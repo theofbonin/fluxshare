@@ -9,6 +9,9 @@ and per-app audio capture. Windows: see "Windows" at the end.
   the portal offers it (else embedded), persist
   mode `ExplicitlyRevoked`. A user cancel is an error. The restore token is single use: save the
   new one from `restore_token()` after every `pick`.
+- `Capture::set_max_size(w, h)` (Linux and Windows, before `start`): frames larger than that
+  are scaled down on the GPU (aspect kept, even sizes, never upscaled; 0x0 = off) before the
+  readback. Linux: DMA-BUF frames only; SHM frames stay full size (media scales them).
 - `Capture::start(max_fps, on_frame)`: can be called once. `on_frame` runs on the PipeWire
   thread. BGRx or BGRA. Buffers are DMA-BUF when possible, else SHM (MemFd/MemPtr); see
   "DMA-BUF" below. Frames
@@ -20,7 +23,9 @@ and per-app audio capture. Windows: see "Windows" at the end.
   new frame is copied once into one private buffer (reused, no per-frame allocation) and we
   draw the cursor on it, saving the pixels under it to undo next time. Buffers that only move
   the cursor produce a frame from that copy, throttled to `max_fps` (a timer delivers the last
-  pending position). Why: with embedded cursor every mouse move made mutter render and read
+  pending position; the thread sleeps while nothing is pending, no periodic timer). The cursor
+  meta is only requested when the portal granted METADATA mode, so an embedded-cursor session
+  never takes the copy path. Why: with embedded cursor every mouse move made mutter render and read
   back a full frame on its main thread, which made the desktop stutter.
 - `cursor_only_frames()`: how many delivered frames only changed the cursor.
 - `buffer_type()`: "DmaBuf", "MemFd", "MemPtr" or "none" (no frame yet).
@@ -67,9 +72,21 @@ blits on the GPU; we do the readback on our capture thread (`linux/egl.rs`):
   XRGB8888/ARGB8888 are queried. Formats are offered as DMA-BUF (modifier list, `DONT_FIXATE`)
   first, SHM second. When mutter leaves the modifier open, we pick one and renegotiate (same
   flow as OBS/libwebrtc).
-- Per frame: `eglCreateImage` (DMA-BUF planes + modifier) → texture → FBO → `glReadPixels`
-  (BGRA) straight into the frame buffer (the private copy when the cursor is metadata, else
-  one reused buffer). Cursor metadata and `max_fps` work as with SHM.
+- Per buffer (once): `eglCreateImage` (DMA-BUF planes + modifier) → texture → FBO, kept until
+  PipeWire removes the buffer or the format is renegotiated (re-imported if its planes change).
+  Per frame: with `set_max_size`, `glBlitFramebuffer` (linear) into a renderbuffer of the output
+  size (halving steps first when the ratio is above 2, so no source pixels are skipped), then
+  `glReadPixels` (BGRA) straight into the frame buffer (the private copy when the cursor is
+  metadata, else one reused buffer). The cursor is scaled to match (position, and the bitmap
+  nearest-neighbour, once per bitmap). `max_fps` works as with SHM. 2 PipeWire buffers.
+- Tried and dropped: reading into a PBO and waiting on an `EGL_ANDROID_native_fence_sync` fd
+  (sleeps instead of NVIDIA's busy wait) was slower than plain `glReadPixels` (1080p: 1.6 vs
+  1.7 ms CPU per frame, 2560x1440: 4.8 vs 3.8 ms) and added ~30 MB RSS; `__GL_YIELD=USLEEP`
+  changed nothing. The readback is all CPU time either way (copy out of driver memory).
+- Measured (RTX 4070, 2560x1440 monitor, full-screen animation, `capture_test` on a mutter
+  node, release build): 720p30 our CPU 8 → 3 %, RSS 88 → 72 MB; 1080p60 16 → 9 %, RSS
+  87 → 81 MB; gnome-shell unchanged within noise (~2-3 % lower). media also skips its CPU
+  scale step now, which `capture_test` doesn't include.
 - Fallback to SHM, automatically: no EGL/GBM, missing extensions, no common modifier, or an
   import failure (that modifier is dropped and the stream renegotiated; none left = SHM). The
   GL context is freed when SHM is negotiated. `FLUXSHARE_NO_DMABUF=1` forces SHM.
@@ -106,9 +123,9 @@ and there is no buffering or IPC layer.
   Per-app: 440 Hz via `paplay` opened after capture starts; checks both are listed and only
   440 Hz is captured. All-except: both must be in `playing_audio_apps`; excluding the 1000 Hz
   PID captures only 440 Hz, excluding nothing captures both.
-- `cargo run -p capture --example capture_test -- <screen|window|node:ID> [out_dir] [secs]`:
+- `cargo run -p capture --example capture_test -- <screen|window|node:ID> [out_dir] [secs] [fps] [WxH]`:
   needs a click in the picker. It captures 5 s (or `secs`), prints frames/fps/format, the
-  buffer type (DmaBuf vs MemFd), cursor-only frames, its own CPU and RSS, writes `frame.ppm`,
+  buffer type (DmaBuf vs MemFd), frames with new content, cursor-only frames, its own CPU and RSS, writes `frame.ppm`,
   and saves the restore token. A second run should skip the picker. `RUST_LOG=1` shows debug
   logs (negotiated format/modifier, fallbacks); `FLUXSHARE_NO_DMABUF=1` compares with SHM.
 
@@ -116,8 +133,8 @@ Build deps: `libpipewire-0.3-dev libspa-0.2-dev libclang-dev`.
 
 ## Windows (`src/windows/`)
 
-Same API, plus Windows-only items: `Source`, `list_sources(kind)`, `Capture::pid()`,
-`Capture::set_max_size(w, h)` and `set_streaming_priority(on)`.
+Same API, plus Windows-only items: `Source`, `list_sources(kind)`, `Capture::pid()` and
+`set_streaming_priority(on)`.
 
 - `list_sources(kind)`: monitors (main first, id `m:<HMONITOR>`) or top-level windows (visible,
   titled, un-owned, not tool windows, not cloaked, not ours; id `w:<HWND>`) with title, exe name

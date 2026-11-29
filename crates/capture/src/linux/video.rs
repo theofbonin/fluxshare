@@ -48,6 +48,9 @@ pub struct Capture {
     worker: Mutex<Option<Worker>>,
     ended: Arc<tokio::sync::watch::Sender<bool>>,
     cursor_only: Arc<AtomicU64>,
+    /// The cursor comes as metadata (else it is embedded in the frames).
+    cursor_meta: bool,
+    max_size: Mutex<(u32, u32)>,
 }
 
 struct Worker {
@@ -108,6 +111,8 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
         worker: Mutex::new(None),
         ended: Arc::new(tokio::sync::watch::channel(false).0),
         cursor_only: Arc::default(),
+        cursor_meta: cursor_mode == CursorMode::METADATA,
+        max_size: Mutex::new((0, 0)),
     })
 }
 
@@ -126,6 +131,8 @@ impl Capture {
             worker: Mutex::new(None),
             ended: Arc::new(tokio::sync::watch::channel(false).0),
             cursor_only: Arc::default(),
+            cursor_meta: true,
+            max_size: Mutex::new((0, 0)),
         }
     }
 
@@ -142,6 +149,13 @@ impl Capture {
     /// Token to pass to the next `pick` to skip the picker (single use; save it every time).
     pub fn restore_token(&self) -> Option<String> {
         self.restore_token.clone()
+    }
+
+    /// DMA-BUF frames larger than `width`x`height` are scaled down on the GPU (aspect kept, even
+    /// sizes) before they are read back. SHM frames stay full size. 0x0 = never scale.
+    /// Call before [`Capture::start`].
+    pub fn set_max_size(&self, width: u32, height: u32) {
+        *self.max_size.lock().unwrap() = (width, height);
     }
 
     /// Start the PipeWire stream. `on_frame` runs on the capture thread for every new frame.
@@ -162,12 +176,16 @@ impl Capture {
         let ended = self.ended.clone();
         let cursor_only = self.cursor_only.clone();
         let buffer_type = self.buffer_type.clone();
+        let cursor_meta = self.cursor_meta;
+        let max_size = *self.max_size.lock().unwrap();
         let on_frame: Box<dyn FnMut(&Frame) + Send> = Box::new(on_frame);
         let thread = std::thread::Builder::new()
             .name("pw-video".into())
             .spawn(move || {
                 let mut state = State::new(on_frame, max_fps.max(1), size, ended, cursor_only);
                 state.buffer_type = buffer_type;
+                state.cursor_meta = cursor_meta;
+                state.max_size = max_size;
                 state.init_dmabuf();
                 if let Err(e) = run(fd, node_id, state, quit_rx, &ready_tx) {
                     let _ = ready_tx.send(Err(e));
@@ -275,6 +293,10 @@ struct State {
     /// Private copy of the last frame, only used when the cursor comes as metadata.
     last: Vec<u8>,
     last_dims: Option<(u32, u32, u32, bool)>,
+    /// Source size of `last` (larger than `last_dims` when scaled on the GPU).
+    last_src: (u32, u32),
+    /// DMA-BUF frames are scaled to fit this (0 = no limit).
+    max_size: (u32, u32),
     /// Pixels under the cursor drawn into `last`, and where (x0, y0, x1, y1).
     under: Vec<u8>,
     saved: Option<(usize, usize, usize, usize)>,
@@ -282,6 +304,9 @@ struct State {
     last_emit: Option<Instant>,
     cursor_only: Arc<AtomicU64>,
     buffer_type: Arc<AtomicU8>,
+    /// Cursor metadata requested (portal cursor mode METADATA). Without it the cursor is in
+    /// the frames and no private copy is needed.
+    cursor_meta: bool,
     /// DMA-BUF importer; `None` = SHM only.
     egl: Option<Egl>,
     /// Importable modifiers per format (empty list = format offered as SHM only).
@@ -315,12 +340,15 @@ impl State {
             cursor: Cursor::default(),
             last: Vec::new(),
             last_dims: None,
+            last_src: (0, 0),
+            max_size: (0, 0),
             under: Vec::new(),
             saved: None,
             pending: false,
             last_emit: None,
             cursor_only,
             buffer_type: Arc::default(),
+            cursor_meta: true,
             egl: None,
             modifiers: vec![(VideoFormat::BGRx, Vec::new()), (VideoFormat::BGRA, Vec::new())],
             modifier: None,
@@ -383,6 +411,16 @@ impl State {
         self.last_emit.is_none_or(|t| t.elapsed() >= self.interval)
     }
 
+    /// How long the loop may sleep: until a pending cursor-only frame is due, else forever.
+    fn timeout(&self) -> pw::loop_::Timeout {
+        if !self.pending {
+            return pw::loop_::Timeout::Infinite;
+        }
+        let left = self.last_emit.map_or(Duration::ZERO, |t| self.interval.saturating_sub(t.elapsed()));
+        // Whole milliseconds, rounded up (rounding down would spin until due).
+        pw::loop_::Timeout::Finite(Duration::from_millis(left.as_nanos().div_ceil(1_000_000) as u64))
+    }
+
     /// Deliver `last` with the cursor drawn on it.
     fn emit(&mut self, cursor_only: bool) {
         let Some((w, h, stride, bgra)) = self.last_dims else {
@@ -396,9 +434,13 @@ impl State {
                 self.last[o..o + row].copy_from_slice(&self.under[i * row..(i + 1) * row]);
             }
         }
-        self.saved = self
-            .cursor
-            .draw(&mut self.last, w as usize, h as usize, stride_u, &mut self.under);
+        self.saved = self.cursor.draw(
+            &mut self.last,
+            (w as usize, h as usize),
+            stride_u,
+            (self.last_src.0 as usize, self.last_src.1 as usize),
+            &mut self.under,
+        );
         (self.on_frame)(&Frame {
             width: w,
             height: h,
@@ -431,6 +473,9 @@ struct Cursor {
     w: usize,
     h: usize,
     pixels: Vec<u8>,
+    /// `pixels` scaled for a downscaled frame, and the (frame size, source size) it is for.
+    scaled: Vec<u8>,
+    scaled_for: Option<((usize, usize), (usize, usize))>,
 }
 
 /// Room for a cursor meta with a `w`x`h` RGBA bitmap.
@@ -466,6 +511,7 @@ impl Cursor {
             return changed; // no new bitmap
         }
         changed = true;
+        self.scaled_for = None;
         (self.hot_x, self.hot_y) = (c.hotspot.x, c.hotspot.y);
         let (w, h) = (b.size.width as usize, b.size.height as usize);
         let (stride, off) = (b.stride.max(0) as usize, b.offset as usize);
@@ -497,27 +543,49 @@ impl Cursor {
         changed
     }
 
-    /// Blend the cursor onto a BGRx/BGRA frame, saving the covered pixels into `under`.
+    /// Blend the cursor onto a BGRx/BGRA frame of size `fw`x`fh` that shows a source of size
+    /// `src` (position and bitmap are scaled to match), saving the covered pixels into `under`.
     /// Returns the covered rectangle.
     fn draw(
-        &self,
+        &mut self,
         frame: &mut [u8],
-        fw: usize,
-        fh: usize,
+        (fw, fh): (usize, usize),
         stride: usize,
+        src: (usize, usize),
         under: &mut Vec<u8>,
     ) -> Option<(usize, usize, usize, usize)> {
         if !self.visible || self.w == 0 {
             return None;
         }
-        let (left, top) = (
+        let (mut left, mut top) = (
             i64::from(self.x) - i64::from(self.hot_x),
             i64::from(self.y) - i64::from(self.hot_y),
         );
+        let (pixels, cw, ch) = if src == (fw, fh) || src.0 == 0 || src.1 == 0 {
+            (&self.pixels, self.w, self.h)
+        } else {
+            left = left * fw as i64 / src.0 as i64;
+            top = top * fh as i64 / src.1 as i64;
+            let cw = (self.w * fw / src.0).max(1);
+            let ch = (self.h * fh / src.1).max(1);
+            if self.scaled_for != Some(((fw, fh), src)) {
+                // Nearest neighbour, once per bitmap and size.
+                self.scaled.clear();
+                for y in 0..ch {
+                    let row = y * self.h / ch * self.w;
+                    for x in 0..cw {
+                        let o = (row + x * self.w / cw) * 4;
+                        self.scaled.extend_from_slice(&self.pixels[o..o + 4]);
+                    }
+                }
+                self.scaled_for = Some(((fw, fh), src));
+            }
+            (&self.scaled, cw, ch)
+        };
         let x0 = left.clamp(0, fw as i64) as usize;
         let y0 = top.clamp(0, fh as i64) as usize;
-        let x1 = (left + self.w as i64).clamp(0, fw as i64) as usize;
-        let y1 = (top + self.h as i64).clamp(0, fh as i64) as usize;
+        let x1 = (left + cw as i64).clamp(0, fw as i64) as usize;
+        let y1 = (top + ch as i64).clamp(0, fh as i64) as usize;
         if x0 >= x1 || y0 >= y1 {
             return None;
         }
@@ -528,7 +596,7 @@ impl Cursor {
             under.extend_from_slice(dst);
             let cy = (y as i64 - top) as usize;
             let cx = (x0 as i64 - left) as usize;
-            let src = &self.pixels[(cy * self.w + cx) * 4..(cy * self.w + cx + (x1 - x0)) * 4];
+            let src = &pixels[(cy * cw + cx) * 4..(cy * cw + cx + (x1 - x0)) * 4];
             for (d, s) in dst
                 .as_chunks_mut::<4>()
                 .0
@@ -570,18 +638,9 @@ fn run(
         },
     )?;
     let state = Rc::new(RefCell::new(state));
-    // Delivers a throttled cursor-only frame once `max_fps` allows it.
-    let (interval, formats) = {
-        let st = state.borrow();
-        (st.interval, st.enum_formats())
-    };
-    let timer = mainloop.loop_().add_timer({
-        let state = state.clone();
-        move |_| state.borrow_mut().flush_pending()
-    });
-    let _ = timer.update_timer(Some(interval), Some(interval));
+    let formats = state.borrow().enum_formats();
     let _listener = stream
-        .add_local_listener_with_user_data(state)
+        .add_local_listener_with_user_data(state.clone())
         .state_changed(|_, st, old, new| {
             tracing::debug!("video stream {old:?} -> {new:?}");
             if matches!(new, pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected) {
@@ -590,6 +649,11 @@ fn run(
         })
         .param_changed(|stream, st, id, param| param_changed(stream, &mut st.borrow_mut(), id, param))
         .process(|stream, st| process(stream, &mut st.borrow_mut()))
+        .remove_buffer(|_, st, b| {
+            if let Some(e) = &mut st.borrow_mut().egl {
+                e.forget(b as usize);
+            }
+        })
         .register()?;
 
     let mut params = formats
@@ -603,14 +667,19 @@ fn run(
         &mut params,
     )?;
 
-    let ml = mainloop.downgrade();
-    let _quit = quit_rx.attach(mainloop.loop_(), move |()| {
-        if let Some(ml) = ml.upgrade() {
-            ml.quit();
-        }
+    let quit = Rc::new(std::cell::Cell::new(false));
+    let _quit = quit_rx.attach(mainloop.loop_(), {
+        let quit = quit.clone();
+        move |()| quit.set(true)
     });
     let _ = ready_tx.send(Ok(()));
-    mainloop.run();
+    // Like `mainloop.run()`, but it also wakes up to deliver a throttled cursor-only frame
+    // once `max_fps` allows it (no periodic timer: no wakeups while nothing is pending).
+    while !quit.get() {
+        let timeout = state.borrow().timeout();
+        mainloop.loop_().iterate(timeout);
+        state.borrow_mut().flush_pending();
+    }
     let _ = stream.disconnect();
     Ok(())
 }
@@ -625,6 +694,9 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
     }
     let s = st.info.size();
     st.size.store(pack(s.width, s.height), Ordering::Relaxed);
+    if let Some(e) = &mut st.egl {
+        e.forget_all(); // new buffers follow
+    }
     let flags = st.info.flags();
     st.modifier = None;
     if flags.bits() & spa::sys::SPA_VIDEO_FLAG_MODIFIER != 0 && st.egl.is_some() {
@@ -678,13 +750,14 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
                     },
                 ))),
             },
-            // Each buffer is a full-resolution frame; a few are enough since we only keep the newest.
+            // Each buffer is a full-resolution frame. We read every frame back right away and give
+            // the buffer back, so 2 are enough (the compositor draws into one while we read the other).
             Property {
                 key: spa::sys::SPA_PARAM_BUFFERS_buffers,
                 flags: PropertyFlags::empty(),
                 value: Value::Choice(ChoiceValue::Int(Choice(
                     ChoiceFlags::empty(),
-                    ChoiceEnum::Range { default: 3, min: 2, max: 4 },
+                    ChoiceEnum::Range { default: 2, min: 2, max: 4 },
                 ))),
             },
         ];
@@ -749,7 +822,9 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
         });
     }
     objs.push(buffers(false));
-    objs.push(meta);
+    if st.cursor_meta {
+        objs.push(meta);
+    }
     let Ok(bytes) = objs.into_iter().map(serialize).collect::<Result<Vec<_>>>() else {
         return;
     };
@@ -796,6 +871,17 @@ fn offered_modifiers(param: &Pod) -> Vec<u64> {
     }
 }
 
+/// Fits `w`x`h` into `max` (aspect kept, even sizes, never upscaled). 0 = no limit.
+fn fit((w, h): (u32, u32), (mw, mh): (u32, u32)) -> (u32, u32) {
+    let (mw, mh) = (if mw == 0 { w } else { mw }, if mh == 0 { h } else { mh });
+    if w <= mw && h <= mh {
+        return (w, h);
+    }
+    let scale = (f64::from(mw) / f64::from(w)).min(f64::from(mh) / f64::from(h));
+    let even = |v: f64| ((v as u32) & !1).max(2);
+    (even(f64::from(w) * scale), even(f64::from(h) * scale))
+}
+
 fn drm_fourcc(fmt: VideoFormat) -> u32 {
     if fmt == VideoFormat::BGRA { egl::DRM_ARGB8888 } else { egl::DRM_XRGB8888 }
 }
@@ -803,8 +889,8 @@ fn drm_fourcc(fmt: VideoFormat) -> u32 {
 /// Where the newest video frame of a `process` call is.
 enum Video<'a> {
     Shm(&'a [u8], u32, u8),
-    /// Planes, plane count, explicit-sync acquire (syncobj fd, point).
-    Dma([Plane; 4], usize, Option<(i32, u64)>),
+    /// Buffer id (`pw_buffer` address), planes, plane count, explicit-sync acquire (syncobj fd, point).
+    Dma(usize, [Plane; 4], usize, Option<(i32, u64)>),
 }
 
 fn process(stream: &pw::stream::Stream, st: &mut State) {
@@ -828,12 +914,17 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
         if sb.is_null() {
             continue;
         }
-        if let Some(m) = unsafe { find_meta(sb, spa::sys::SPA_META_Cursor) } {
+        if st.cursor_meta
+            && let Some(m) = unsafe { find_meta(sb, spa::sys::SPA_META_Cursor) }
+        {
             has_meta = true;
             cursor_changed |= st.cursor.update(m);
         }
         if let Some(v) = unsafe { video_data(sb, &st.info) } {
-            video = Some(v);
+            video = Some(match v {
+                Video::Dma(_, p, n, a) => Video::Dma(st.bufs[i] as usize, p, n, a),
+                v => v,
+            });
         }
     }
     let s = st.info.size();
@@ -843,23 +934,24 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
     // Explicit sync: wait until the compositor's rendering into the buffer is done. If it
     // isn't in time, drop the frame rather than send a half-drawn one.
     let ready = match (&video, &st.sync) {
-        (Some(Video::Dma(_, _, Some((fd, point)))), Some(sync)) => sync
+        (Some(Video::Dma(_, _, _, Some((fd, point)))), Some(sync)) => sync
             .wait(*fd, *point, Duration::from_millis(100))
             .inspect_err(|e| tracing::warn!("DMA-BUF frame dropped: {e:#}"))
             .is_ok(),
         _ => true,
     };
-    if let (Some(Video::Dma(planes, n, _)), true) = (&video, ready) {
-        let stride = s.width * 4;
+    if let (Some(Video::Dma(id, planes, n, _)), true) = (&video, ready) {
+        let (dw, dh) = fit((s.width, s.height), st.max_size);
+        let stride = dw * 4;
         let buf = if has_meta { &mut st.last } else { &mut st.readback };
-        buf.resize(stride as usize * s.height as usize, 0);
+        buf.resize(stride as usize * dh as usize, 0);
         let (fourcc, modifier) = (drm_fourcc(st.info.format()), st.modifier.unwrap_or(egl::MOD_INVALID));
         let res = match &mut st.egl {
-            Some(e) => e.read(&planes[..*n], s.width, s.height, fourcc, modifier, buf, stride),
+            Some(e) => e.read(*id, &planes[..*n], (s.width, s.height), fourcc, modifier, (dw, dh), buf, stride),
             None => Err(anyhow!("no EGL")),
         };
         match res {
-            Ok(()) => dma_target = Some(stride),
+            Ok(()) => dma_target = Some((dw, dh)),
             Err(e) => {
                 // Drop this modifier and renegotiate; with none left this ends up on SHM.
                 if has_meta {
@@ -885,23 +977,26 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
                 st.last.extend_from_slice(data);
                 st.saved = None;
                 st.last_dims = Some((s.width, s.height, stride, bgra));
+                st.last_src = (s.width, s.height);
                 st.emit(false);
             } else {
                 // Cursor embedded by the compositor: hand out the mapped buffer itself.
                 (st.on_frame)(&Frame { width: s.width, height: s.height, stride, data, bgra });
             }
         }
-        (Some(Video::Dma(_, _, acquire)), Some(stride)) => {
+        (Some(Video::Dma(_, _, _, acquire)), Some((dw, dh))) => {
             if st.buffer_type.swap(BUF_DMABUF, Ordering::Relaxed) != BUF_DMABUF {
-                tracing::debug!("DMA-BUF frames, explicit sync: {}", acquire.is_some());
+                tracing::debug!("DMA-BUF frames, explicit sync: {}, {dw}x{dh}", acquire.is_some());
             }
+            let stride = dw * 4;
             if has_meta {
                 st.saved = None;
-                st.last_dims = Some((s.width, s.height, stride, bgra));
+                st.last_dims = Some((dw, dh, stride, bgra));
+                st.last_src = (s.width, s.height);
                 st.emit(false);
             } else {
                 let data = &st.readback;
-                (st.on_frame)(&Frame { width: s.width, height: s.height, stride, data, bgra });
+                (st.on_frame)(&Frame { width: dw, height: dh, stride, data, bgra });
             }
         }
         _ => {
@@ -1025,7 +1120,7 @@ unsafe fn video_data<'a>(sb: *const spa::sys::spa_buffer, info: &VideoInfoRaw) -
                 let t = unsafe { std::ptr::read_unaligned(m.as_ptr().cast::<spa::sys::spa_meta_sync_timeline>()) };
                 (fd, t.acquire_point)
             });
-        return Some(Video::Dma(planes, n, acquire));
+        return Some(Video::Dma(0, planes, n, acquire));
     }
     let ty = match ty {
         spa::buffer::DataType::MemFd => BUF_MEMFD,
@@ -1183,6 +1278,7 @@ mod tests {
         // 4x4 BGRx frame, stride 20, all grey.
         st.last = vec![100; 20 * 3 + 16];
         st.last_dims = Some((4, 4, 20, false));
+        st.last_src = (4, 4);
         let px = |d: &[u8], x: usize, y: usize| d[y * 20 + x * 4..y * 20 + x * 4 + 4].to_vec();
 
         assert!(st.cursor.update(&meta(1, 1, true)));
@@ -1201,5 +1297,27 @@ mod tests {
         assert_eq!(px(&d, 2, 2), [0, 0, 255, 255]);
         assert_eq!(px(&d, 3, 3), [0, 0, 255, 255]);
         assert_eq!(st.cursor_only.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cursor_scaled_with_frame() {
+        let mut c = Cursor::default();
+        assert!(c.update(&meta(5, 5, true))); // 2x2 bitmap, top-left at (4, 4) in the source
+        // 4x4 frame showing an 8x8 source: cursor at (2, 2), 1x1.
+        let mut frame = vec![100u8; 16 * 4];
+        let mut under = Vec::new();
+        assert_eq!(c.draw(&mut frame, (4, 4), 16, (8, 8), &mut under), Some((2, 2, 3, 3)));
+        assert_eq!(frame[2 * 16 + 2 * 4..2 * 16 + 3 * 4], [0, 0, 255, 255]);
+        assert_eq!(frame[3 * 16 + 3 * 4..3 * 16 + 4 * 4], [100; 4]);
+    }
+
+    #[test]
+    fn fit_keeps_aspect_and_even() {
+        assert_eq!(fit((2560, 1440), (1920, 1080)), (1920, 1080));
+        assert_eq!(fit((2560, 1440), (1280, 720)), (1280, 720));
+        assert_eq!(fit((1000, 1000), (1280, 720)), (720, 720));
+        assert_eq!(fit((1281, 721), (1280, 720)), (1278, 720));
+        assert_eq!(fit((800, 600), (1280, 720)), (800, 600));
+        assert_eq!(fit((800, 600), (0, 0)), (800, 600));
     }
 }
