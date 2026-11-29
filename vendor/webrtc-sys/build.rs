@@ -151,6 +151,9 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=dxgi");
             println!("cargo:rustc-link-lib=dylib=dwmapi");
             println!("cargo:rustc-link-lib=dylib=shcore");
+            // FluxShare: hardware H.264 decoding via Media Foundation.
+            println!("cargo:rustc-link-lib=dylib=mfplat");
+            println!("cargo:rustc-link-lib=dylib=mfuuid");
 
             //let path = env::current_dir().unwrap();
             //println!("cargo:rustc-link-search=native={}/vaapi-windows/x64/lib", path.display());
@@ -158,6 +161,7 @@ fn main() {
             //println!("cargo:rustc-link-lib=dylib=va_win32");
 
             builder
+                .file("src/windows/fluxshare_mf_decoder.cpp")
                 //.include("./vaapi-windows/DirectX-Headers-1.0/include")
                 //.include(path::PathBuf::from("./vaapi-windows/x64/include"))
                 //.file("vaapi-windows/DirectX-Headers-1.0/src/dxguids.cpp")
@@ -305,6 +309,7 @@ fn main() {
                         .file("src/nvidia/h264_decoder_impl.cpp")
                         .file("src/nvidia/h265_decoder_impl.cpp")
                         .file("src/nvidia/nvidia_decoder_factory.cpp")
+                        .file("src/nvidia/fluxshare_nvdec.cpp")
                         .file("src/nvidia/nvidia_encoder_factory.cpp")
                         .file("src/nvidia/cuda_context.cpp")
                         .flag("-Wno-deprecated-declarations")

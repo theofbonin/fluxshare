@@ -16,12 +16,14 @@
 
 #include "livekit/video_decoder_factory.h"
 
+#include <atomic>
 #include <cstdlib>
 
 #include <modules/video_coding/codecs/av1/av1_svc_config.h>
 #include "api/environment/environment.h"
 #include "api/video_codecs/av1_profile.h"
 #include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_decoder_software_fallback_wrapper.h"
 #include "livekit/objc_video_factory.h"
 #include "media/base/media_constants.h"
 #include "modules/video_coding/codecs/h264/include/h264.h"
@@ -37,11 +39,20 @@
 #include "livekit/android.h"
 #endif
 
+#if defined(_WIN32)
+#include "windows/fluxshare_mf_decoder.h"
+#endif
+
 #if defined(USE_NVIDIA_VIDEO_CODEC)
+#include "nvidia/fluxshare_nvdec.h"
 #include "nvidia/nvidia_decoder_factory.h"
 #endif
 
 namespace livekit_ffi {
+
+// FluxShare: "Hardware video decoding" setting, read when a decoder is
+// created (i.e. when a watch starts). See fluxshare_hwdec_set() below.
+std::atomic<bool> g_hwdec_on{false};
 
 namespace {
 // H264Decoder::IsSupported() only reflects the WEBRTC_USE_H264 build flag;
@@ -141,6 +152,33 @@ VideoDecoderFactory::CodecSupport VideoDecoderFactory::QueryCodecSupport(
 
 std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
     const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
+#if defined(USE_NVIDIA_VIDEO_CODEC)
+  // FluxShare: with the setting on, H.264/VP8 go to NVDEC, with libwebrtc's
+  // software decoder as automatic fallback (NVDEC unavailable or failing).
+  // Nothing touches CUDA until the wrapper configures the NVDEC decoder.
+  if (g_hwdec_on.load()) {
+    const bool vp8 = absl::EqualsIgnoreCase(format.name, webrtc::kVp8CodecName);
+    const bool h264 = absl::EqualsIgnoreCase(format.name,
+                                             webrtc::kH264CodecName) &&
+                      internal_h264_decoder_works_;
+    if (vp8 || h264) {
+      return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(
+          env,
+          vp8 ? webrtc::CreateVp8Decoder(env) : webrtc::H264Decoder::Create(),
+          CreateFluxNvdecDecoder(vp8 ? webrtc::kVideoCodecVP8
+                                     : webrtc::kVideoCodecH264));
+    }
+  }
+#elif defined(_WIN32)
+  // FluxShare: Windows has no in-box VP8 decoder MFT, so only H.264 goes to
+  // Media Foundation (D3D11/DXVA), with the software decoder as fallback.
+  if (g_hwdec_on.load() && internal_h264_decoder_works_ &&
+      absl::EqualsIgnoreCase(format.name, webrtc::kH264CodecName)) {
+    return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(
+        env, webrtc::H264Decoder::Create(), CreateFluxMfH264Decoder());
+  }
+#endif
+
   for (const auto& factory : factories_) {
     for (const auto& supported_format : factory->GetSupportedFormats()) {
       if (supported_format.IsSameCodec(format))
@@ -190,3 +228,17 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
 }
 
 }  // namespace livekit_ffi
+
+// FluxShare: called from the media crate (extern "C").
+extern "C" bool fluxshare_hwdec_compiled() {
+#if defined(USE_NVIDIA_VIDEO_CODEC) || defined(_WIN32)
+  return true;
+#else
+  return false;
+#endif
+}
+
+// "Hardware video decoding" on/off; applies to decoders created afterwards.
+extern "C" void fluxshare_hwdec_set(bool on) {
+  livekit_ffi::g_hwdec_on.store(on);
+}

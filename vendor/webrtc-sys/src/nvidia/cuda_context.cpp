@@ -166,10 +166,13 @@ bool CudaContext::Initialize() {
       cuDeviceGetName(device_name, sizeof(device_name), cu_device));
   RTC_LOG(LS_INFO) << "CUDA device name: " << device_name;
 
+  // FluxShare: block (instead of spin) while waiting for the GPU, so a
+  // decoder/encoder waiting on a frame does not burn a CPU core.
+  const unsigned int flags = CU_CTX_SCHED_BLOCKING_SYNC;
 #if CUDA_VERSION >= 13000
-  CUCTX_CUDA_CALL_ERROR(cuCtxCreate(&context, nullptr, 0, cu_device));
+  CUCTX_CUDA_CALL_ERROR(cuCtxCreate(&context, nullptr, flags, cu_device));
 #else
-  CUCTX_CUDA_CALL_ERROR(cuCtxCreate(&context, 0, cu_device));
+  CUCTX_CUDA_CALL_ERROR(cuCtxCreate(&context, flags, cu_device));
 #endif
   if (context == nullptr) {
     RTC_LOG(LS_ERROR) << "Failed to create CUDA context.";
