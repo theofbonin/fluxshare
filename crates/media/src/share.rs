@@ -26,6 +26,13 @@ const CHANNELS: u32 = 2;
 /// 10 ms of interleaved stereo samples: the unit the audio source takes.
 const CHUNK: usize = (SAMPLE_RATE / 100 * CHANNELS) as usize;
 const MAX_BITRATE_CEILING: u64 = 9_000_000;
+/// How often the viewer state (dynacast: is our encoder layer active?) is polled.
+const VIEWER_POLL: Duration = Duration::from_millis(500);
+/// Without viewers, still push one frame this often so a new viewer gets a picture at once.
+const IDLE_KEEPALIVE: Duration = Duration::from_secs(1);
+/// A new output size is used only once the source size has been stable this long: every size
+/// change makes libwebrtc re-create the VP8 encoder (25-55 MB calloc + keyframe).
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct ShareOptions {
@@ -52,6 +59,10 @@ pub enum PixelFormat {
     Bgrx,
     /// Bytes B, G, R, A (alpha ignored).
     Bgra,
+    /// NV12 (e.g. straight from a GPU video processor): Y plane (`stride` bytes per row,
+    /// `height` rows) immediately followed by the interleaved UV plane (same stride, half the
+    /// rows). Skips the RGB → YUV conversion.
+    Nv12,
 }
 
 pub struct VideoFrame<'a> {
@@ -85,10 +96,12 @@ pub(crate) fn default_bitrate(width: u32, height: u32, fps: u32) -> u64 {
 pub(crate) struct Published {
     video: TrackSid,
     audio: Option<TrackSid>,
+    viewer_poll: tokio::task::AbortHandle,
 }
 
 impl Published {
     pub(crate) async fn unpublish(self, room: &Room) {
+        self.viewer_poll.abort();
         let lp = room.local_participant();
         for sid in std::iter::once(self.video).chain(self.audio) {
             if let Err(e) = lp.unpublish_track(&sid).await {
@@ -108,7 +121,7 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions) -> Result<(Publishe
     let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(video.clone()));
     let video_pub = lp
         .publish_track(
-            LocalTrack::Video(track),
+            LocalTrack::Video(track.clone()),
             TrackPublishOptions {
                 source: TrackSource::Screenshare,
                 stream: "screen_share".into(),
@@ -171,14 +184,37 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions) -> Result<(Publishe
             video,
             audio,
             max_size: (opts.width, opts.height),
-            min_interval: Duration::from_secs_f64(0.95 / fps as f64),
+            interval: Duration::from_secs(1) / fps,
             start: Instant::now(),
-            video_state: Mutex::new(VideoState { scratch: Vec::new(), last: None }),
+            video_state: Mutex::new(VideoState::default()),
             audio_state: Mutex::new(AudioState { buf: [0; CHUNK], len: 0 }),
             preview: Arc::default(),
+            viewers: tokio::sync::watch::Sender::new(true),
         }),
     };
-    Ok((Published { video: video_pub.sid(), audio: audio_sid }, handle))
+    let viewer_poll = tokio::spawn(poll_viewers(Arc::downgrade(&handle.inner), track)).abort_handle();
+    Ok((Published { video: video_pub.sid(), audio: audio_sid, viewer_poll }, handle))
+}
+
+/// With dynacast the SFU turns our only encoding off while nobody subscribes. Mirror that into
+/// `ShareInner::viewers` so `push_video` can skip its work (and the app can pause capture).
+async fn poll_viewers(inner: std::sync::Weak<ShareInner>, track: LocalVideoTrack) {
+    let mut tick = tokio::time::interval(VIEWER_POLL);
+    loop {
+        tick.tick().await;
+        let Some(inner) = inner.upgrade() else { break };
+        let layers = track.publishing_layers();
+        // No layers = no sender (yet / any more): unknown, assume watched.
+        let watched = layers.is_empty() || layers.iter().any(|l| l.active);
+        inner.viewers.send_if_modified(|v| {
+            let changed = *v != watched;
+            if changed {
+                tracing::debug!("screen share viewers: {watched}");
+            }
+            *v = watched;
+            changed
+        });
+    }
 }
 
 /// Feeds the published tracks. Cheap to clone; usable from any thread.
@@ -191,11 +227,14 @@ struct ShareInner {
     video: NativeVideoSource,
     audio: Option<NativeAudioSource>,
     max_size: (u32, u32),
-    min_interval: Duration,
+    /// 1 / fps.
+    interval: Duration,
     start: Instant,
     video_state: Mutex<VideoState>,
     audio_state: Mutex<AudioState>,
     preview: Arc<PreviewShared>,
+    /// Whether anyone subscribes to our screen-share video (see `poll_viewers`).
+    viewers: tokio::sync::watch::Sender<bool>,
 }
 
 /// Self-preview tap. Idle (one atomic load per pushed frame) unless a [`PreviewHandle`] exists.
@@ -259,10 +298,59 @@ impl Drop for PreviewHandle {
     }
 }
 
+#[derive(Default)]
 struct VideoState {
-    /// Output-size ARGB, only used when the frame must be scaled down (reused, sized once).
+    /// Output-size ARGB, only used when the frame must be scaled (reused, sized once).
     scratch: Vec<u8>,
-    last: Option<Instant>,
+    /// Pacing: earliest time the next frame is due (advances by `interval` per accepted frame).
+    next: Option<Instant>,
+    /// Last frame actually converted and sent.
+    last_sent: Option<Instant>,
+    /// Current output size.
+    out: Option<(u32, u32)>,
+    /// A different output size wanted since this instant (resize debounce).
+    pending: Option<((u32, u32), Instant)>,
+}
+
+impl VideoState {
+    /// Frame pacing tolerant of jitter: frames are accepted on a 1/fps grid, up to 0.45 of an
+    /// interval early, so a source already paced to `fps` (e.g. Windows capture, >= 0.97x the
+    /// interval apart) never loses frames it has read back. The grid advances one interval per
+    /// accepted frame and only resyncs after a gap of more than one interval, so the long-run
+    /// rate stays <= fps.
+    fn pace(&mut self, now: Instant, interval: Duration) -> bool {
+        if self.next.is_some_and(|next| now + interval * 9 / 20 < next) {
+            return false;
+        }
+        self.next = Some(match self.next {
+            Some(next) if now < next + interval => next + interval,
+            _ => now + interval,
+        });
+        true
+    }
+
+    /// Output size for a source frame of `src`: switches to a new fit only after it has been
+    /// wanted for `RESIZE_DEBOUNCE` (meanwhile frames are scaled into the old size).
+    fn out_size(&mut self, src: (u32, u32), max: (u32, u32), now: Instant) -> (u32, u32) {
+        let want = yuv::fit(src, max);
+        match self.out {
+            Some(out) if out != want => match self.pending {
+                Some((p, since)) if p == want => {
+                    if now.duration_since(since) < RESIZE_DEBOUNCE {
+                        return out;
+                    }
+                }
+                _ => {
+                    self.pending = Some((want, now));
+                    return out;
+                }
+            },
+            _ => {}
+        }
+        self.pending = None;
+        self.out = Some(want);
+        want
+    }
 }
 
 struct AudioState {
@@ -272,28 +360,59 @@ struct AudioState {
 
 impl ShareHandle {
     /// Converts the frame to I420 (scaling down if needed) and hands it to the encoder.
-    /// Frames arriving faster than the configured fps are dropped before any work.
+    /// Frames arriving faster than the configured fps are dropped before any work, and while
+    /// nobody watches (see [`ShareHandle::has_viewers`]) only one frame per second is sent.
     pub fn push_video(&self, frame: &VideoFrame) {
         let s = &*self.inner;
         let (w, h) = (frame.width, frame.height);
-        if w == 0 || h == 0 || (frame.stride as usize) < w as usize * 4 {
+        let nv12 = frame.format == PixelFormat::Nv12;
+        let row = if nv12 { w as usize } else { w as usize * 4 };
+        if w == 0 || h == 0 || (frame.stride as usize) < row {
             return;
         }
-        if frame.data.len() < frame.stride as usize * (h as usize - 1) + w as usize * 4 {
+        let stride = frame.stride as usize;
+        let min_len = if nv12 {
+            stride * (h as usize + h.div_ceil(2) as usize) // full last UV row (libwebrtc asserts it)
+        } else {
+            stride * (h as usize - 1) + row
+        };
+        if frame.data.len() < min_len {
             tracing::warn!("short video frame dropped");
             return;
         }
         let mut st = s.video_state.lock().unwrap();
         let now = Instant::now();
-        if st.last.is_some_and(|t| now.duration_since(t) < s.min_interval) {
+        if !st.pace(now, s.interval) {
             return;
         }
-        st.last = Some(now);
+        let idle = !*s.viewers.borrow() && !s.preview.on.load(Ordering::Relaxed);
+        if idle && st.last_sent.is_some_and(|t| now.duration_since(t) < IDLE_KEEPALIVE) {
+            return;
+        }
+        st.last_sent = Some(now);
 
         // PixelFormat Bgrx/Bgra are both libyuv "ARGB" (little-endian B,G,R,A bytes).
-        let (dw, dh) = yuv::fit((w, h), s.max_size);
+        let (dw, dh) = st.out_size((w, h), s.max_size, now);
         let mut out = I420Buffer::new(dw, dh);
-        if (dw, dh) == (w, h) {
+        if nv12 {
+            let (src_y, src_uv) = frame.data.split_at(stride * h as usize);
+            let to_i420 = |dst: &mut I420Buffer| {
+                let (sy, su, sv) = dst.strides();
+                let (y, u, v) = dst.data_mut();
+                yuv_helper::nv12_to_i420(src_y, frame.stride, src_uv, frame.stride, y, sy, u, su, v, sv, w as i32, h as i32);
+            };
+            if (dw, dh) == (w, h) {
+                to_i420(&mut out);
+            } else {
+                let mut full = I420Buffer::new(w, h);
+                to_i420(&mut full);
+                let (y, u, v) = full.data();
+                let (stride_y, stride_u, stride_v) = full.strides();
+                let src = yuv::Planes { y, u, v, stride_y, stride_u, stride_v };
+                let strides = out.strides();
+                yuv::scale_i420(&src, w, h, out.data_mut(), strides, dw, dh);
+            }
+        } else if (dw, dh) == (w, h) {
             let (sy, su, sv) = out.strides();
             let (y, u, v) = out.data_mut();
             yuv_helper::argb_to_i420(frame.data, frame.stride, y, sy, u, su, v, sv, w as i32, h as i32);
@@ -318,6 +437,18 @@ impl ShareHandle {
             buffer: out,
         };
         s.video.capture_frame(&frame);
+    }
+
+    /// Whether anyone currently watches the share (dynacast keeps our encoder on), updated
+    /// about twice a second. `true` until the SFU has said otherwise. While `false`, the app may
+    /// pause capture; `push_video` already skips almost all work.
+    pub fn has_viewers(&self) -> bool {
+        *self.inner.viewers.borrow()
+    }
+
+    /// Receiver for [`ShareHandle::has_viewers`] changes (`changed().await`).
+    pub fn viewers(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.inner.viewers.subscribe()
     }
 
     /// Starts the self-preview: at most `max_fps` frames per second of the published video.
@@ -361,7 +492,42 @@ impl ShareHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::default_bitrate;
+    use super::*;
+
+    #[test]
+    fn pacing_tolerates_jitter() {
+        let iv = Duration::from_secs(1) / 30;
+        let t0 = Instant::now();
+        let mut st = VideoState::default();
+        // 30 fps source, every other frame 10 ms early: all accepted.
+        let accepted = (0..60u32)
+            .filter(|&i| {
+                let t = t0 + iv * i - if i % 2 == 1 { Duration::from_millis(10) } else { Duration::ZERO };
+                st.pace(t, iv)
+            })
+            .count();
+        assert_eq!(accepted, 60);
+        // 60 fps source into 30 fps: every other frame.
+        let mut st = VideoState::default();
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!((0..120u32).filter(|&i| st.pace(t1 + iv * i / 2, iv)).count(), 60);
+    }
+
+    #[test]
+    fn resize_is_debounced() {
+        let t0 = Instant::now();
+        let max = (1280, 720);
+        let mut st = VideoState::default();
+        assert_eq!(st.out_size((1920, 1080), max, t0), (1280, 720));
+        // Drag-resize: sizes keep changing, output stays.
+        for i in 1..20u32 {
+            let t = t0 + Duration::from_millis(50 * i as u64);
+            assert_eq!(st.out_size((1000 + i * 10, 700), max, t), (1280, 720));
+        }
+        let t = t0 + Duration::from_secs(1);
+        assert_eq!(st.out_size((800, 600), max, t), (1280, 720));
+        assert_eq!(st.out_size((800, 600), max, t + RESIZE_DEBOUNCE), (800, 600));
+    }
 
     #[test]
     fn bitrate_defaults_match_fluxer() {
