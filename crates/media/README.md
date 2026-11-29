@@ -29,6 +29,12 @@ until loaded. `media::init_pipewire()` loads them (`webrtc::InitializePipeWire()
 the pipewire crate works normally. **The app must call it at startup, before the capture crate
 touches PipeWire.** `media`'s own playback calls it too.
 
+## Allocator tuning (app should call `media::tune_allocator()`)
+
+First thing in `main`: glibc `mallopt(M_ARENA_MAX, 2)` + fixed `M_MMAP_THRESHOLD` 256 KiB, so
+big buffers (VP8 encoder state, frames) go back to the OS when freed. No-op off Linux/glibc.
+Measured in `docs/reviews/perf-media.md` #4 (viewer peak 47 → 43 MB).
+
 ## API (vs ARCHITECTURE.md)
 
 Same shape, with these refinements:
@@ -44,6 +50,9 @@ Same shape, with these refinements:
   participant left or the call ended). A `WatchFrame` holds I420 already scaled to the target
   size; `write_rgba(dst, stride)` converts straight into the GUI's pixel buffer (RGBA byte
   order). That avoids an extra RGBA copy, and frames the GUI never takes are never converted.
+- `WatchHandle::set_video_paused(bool)`: for a hidden watch view. Disables the remote video
+  track (the SFU stops forwarding: no download, decode or scaling); audio keeps playing;
+  `next_frame` just waits. Resuming takes a moment (keyframe).
 - `WatchHandle::set_target_size(w, h)`: max size, aspect kept, never upscaled; 0x0 (the
   default) = source size. `set_volume(f32)`: 1.0 = unchanged. `audio_level()` added (peak of the
   last 10 ms, before volume; used by the test, handy for a "has audio" indicator).
@@ -51,7 +60,19 @@ Same shape, with these refinements:
   (free tier). `max_bitrate: 0` = Fluxer's formula (720p30 3 Mbps, 1080p30 4.5 Mbps, cap 9 Mbps).
   Frames larger than width x height are scaled down (aspect kept). Frames arriving faster than
   `fps` are dropped before conversion.
-- `VideoFrame.format: PixelFormat::{Bgrx, Bgra}`.
+- `VideoFrame.format: PixelFormat::{Bgrx, Bgra, Nv12}`. `Nv12` = Y plane then interleaved UV,
+  same `stride` (e.g. from a GPU video processor); skips the RGB → YUV conversion.
+- Pacing: frames are accepted on a 1/fps grid, up to 0.45 interval early, so a source already
+  paced to `fps` (with jitter) loses nothing; the long-run rate stays ≤ fps.
+- Output size changes (window resize, different source size) take effect only after the new
+  size has been stable 500 ms; meanwhile frames are scaled into the old size. Each size change
+  re-creates libvpx (25-55 MB calloc + keyframe). ARGB downscales of ≤2x use bilinear (cheaper
+  than box), bigger ones box.
+- `ShareHandle::has_viewers()` / `viewers()` (a `tokio::sync::watch::Receiver<bool>`): whether
+  dynacast keeps our encoding on (polled every 500 ms). The SFU turns it off ~10 s after the
+  last viewer leaves (or after publishing with nobody watching). While `false`, `push_video`
+  converts only one frame per second (unless a self-preview is on); the app may also pause
+  capture. Audio keeps flowing.
 - `ShareHandle::preview(max_fps) -> PreviewHandle`: self-preview tap on the frames being
   published (exact encoded size/crop/cursor, no SFU round trip). While the handle lives, at most
   `max_fps` frames are scaled to `set_target_size` and offered through `next_frame()` (a
@@ -73,8 +94,24 @@ cargo run -p media --example loopback                         # E2EE, both clien
 cargo run -p media --example loopback -- --wrong-key          # must receive nothing decodable
 cargo run -p media --example loopback -- --wrong-key --disable-e2ee  # set_e2ee(false) → plaintext
 cargo run -p media --example loopback -- pub --secs 16 &  cargo run -p media --example loopback -- sub
+cargo run -p media --example loopback -- --pause    # set_video_paused: no frames while paused
+cargo run -p media --example loopback -- --nv12     # NV12 input
+cargo run -p media --example loopback -- --src 2560x1440 --out 1920x1080 --fps 60
 ```
 Measured (debug build, 1920x1080 BGRx in, published at 720p30, watched at 960x540, E2EE on):
 about 30 fps received, every frame had the right size and colours, stereo audio arrived (L ≠ R),
 and `StreamEnded` fired. Wrong key: 0 frames and silence. VmRSS: publisher ~92 MB (16 MB of it
 is the test-pattern buffers), subscriber ~55 MB. CPU: ~25-30 % / ~13 % of one core.
+
+Release build, separate pub/sub processes, after the perf fixes (2026-11-28, busy machine,
+load 5-20, so CPU is ±5 points; peak RSS from VmHWM; the test pattern itself costs a memcpy
+of the whole source frame per frame):
+
+| | before | after |
+|---|---|---|
+| 720p30 (1080p src), pub / sub peak RSS | 72-78 / 36-41 MB | 74-77 / 35-36 MB |
+| 720p30 pub / sub CPU | 26-52 % / 9-15 % | 28-55 % / 10-17 % (noise) |
+| 1080p60 (1440p src), sub frames received | 45 fps | 56 fps (jitter-tolerant pacing) |
+| 1080p60 pub / sub peak RSS | 145-163 / 48-57 MB | 146-163 / 44-51 MB |
+| No viewer, pub CPU 720p30 / 1080p60 | 12-17 % / 36-39 % | 7-8 % / 17 % (test pattern only) |
+| Hidden watch view, sub CPU 720p30 / 1080p60 | 12 % / 48 % (still decoding) | 4 % / 4 % (`set_video_paused`) |

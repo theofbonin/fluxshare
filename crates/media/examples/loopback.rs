@@ -4,8 +4,14 @@
 //! checks frame size, colours and audio level.
 //!
 //!   cargo run -p media --example loopback -- [both|pub|sub] [--wrong-key] [--disable-e2ee] [--preview] [--secs N] [--url ws://..]
+//!       [--src WxH] [--out WxH] [--fps N]
 //!
 //! --preview: "pub" also runs the self-preview (15 fps, 320x180, converted to RGBA).
+//! --nv12: "pub" pushes the test pattern as NV12 instead of BGRx.
+//! --pause: "sub" pauses the video (`set_video_paused`) from 3 s to 6 s after the first frame
+//! and checks that nothing arrives while paused (after 0.5 s) and that frames resume.
+//! --src / --out / --fps: test-pattern size (default 1920x1080), published size (1280x720) and
+//! fps (30, also the push rate). Keep 16:9 so the subscriber's 960x540 check holds.
 //!
 //! Exit code 0 = expectations met. With --wrong-key nothing decodable may arrive, unless
 //! --disable-e2ee is also given (both sides then call `set_e2ee(false)` and send plaintext).
@@ -17,7 +23,6 @@ use livekit_api::access_token::{AccessToken, VideoGrants};
 use media::{Call, CallEvent, PixelFormat, ShareOptions, VideoFrame};
 
 const KEY: &str = "Zm9vYmFyYmF6cXV4LXRlc3Qta2V5LTQzLWNoYXJzLWxvbmc"; // 43-char base64url-like string
-const SRC: (u32, u32) = (1920, 1080);
 const VIEW: (u32, u32) = (960, 540);
 /// Colour bars (B, G, R) left to right.
 const BARS: [[u8; 3]; 4] = [[0, 0, 255], [0, 255, 0], [255, 0, 0], [0, 255, 255]];
@@ -27,20 +32,36 @@ struct Args {
     wrong_key: bool,
     disable_e2ee: bool,
     preview: bool,
+    pause: bool,
+    nv12: bool,
     secs: u64,
     url: String,
+    src: (u32, u32),
+    out: (u32, u32),
+    fps: u32,
+}
+
+fn size(s: Option<String>) -> Option<(u32, u32)> {
+    let s = s?;
+    let (w, h) = s.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
 }
 
 fn args() -> Args {
-    let mut a = Args { role: "both".into(), wrong_key: false, disable_e2ee: false, preview: false, secs: 10, url: "ws://127.0.0.1:7880/".into() };
+    let mut a = Args { role: "both".into(), wrong_key: false, disable_e2ee: false, preview: false, pause: false, nv12: false, secs: 10, url: "ws://127.0.0.1:7880/".into(), src: (1920, 1080), out: (1280, 720), fps: 30 };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--wrong-key" => a.wrong_key = true,
             "--disable-e2ee" => a.disable_e2ee = true,
             "--preview" => a.preview = true,
+            "--pause" => a.pause = true,
+            "--nv12" => a.nv12 = true,
             "--secs" => a.secs = it.next().and_then(|s| s.parse().ok()).unwrap_or(10),
             "--url" => a.url = it.next().unwrap_or(a.url),
+            "--src" => a.src = size(it.next()).unwrap_or(a.src),
+            "--out" => a.out = size(it.next()).unwrap_or(a.out),
+            "--fps" => a.fps = it.next().and_then(|s| s.parse().ok()).unwrap_or(30),
             role => a.role = role.to_owned(),
         }
     }
@@ -63,12 +84,19 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
-async fn publisher(url: String, secs: u64, disable_e2ee: bool, preview: bool) -> Result<()> {
+async fn publisher(a: Args) -> Result<()> {
+    let Args { url, secs, disable_e2ee, preview, src, out, fps, nv12, .. } = a;
     let (call, _events) = Call::connect(&url, &token("pub"), Some(KEY.into())).await?;
     if disable_e2ee {
         call.set_e2ee(false).await;
     }
-    let share = call.start_share(ShareOptions { with_audio: true, ..Default::default() }).await?;
+    let share = call.start_share(ShareOptions { width: out.0, height: out.1, fps, with_audio: true, ..Default::default() }).await?;
+    let mut viewers = share.viewers();
+    tokio::spawn(async move {
+        while viewers.changed().await.is_ok() {
+            println!("pub: has viewers: {}", *viewers.borrow());
+        }
+    });
 
     let preview = preview.then(|| {
         let mut p = share.preview(15);
@@ -92,7 +120,7 @@ async fn publisher(url: String, secs: u64, disable_e2ee: bool, preview: bool) ->
     let video = share.clone();
     let stop = Instant::now() + Duration::from_secs(secs);
     let vthread = std::thread::spawn(move || {
-        let (w, h) = SRC;
+        let (w, h) = src;
         let stride = w * 4;
         let mut base = vec![0u8; (stride * h) as usize];
         for (x, px) in base.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -100,6 +128,7 @@ async fn publisher(url: String, secs: u64, disable_e2ee: bool, preview: bool) ->
             px.copy_from_slice(&[bar[0], bar[1], bar[2], 255]);
         }
         let mut frame = base.clone();
+        let mut nv12_buf = vec![0u8; (w * h * 3 / 2) as usize];
         let mut n = 0u32;
         let start = Instant::now();
         while Instant::now() < stop {
@@ -110,9 +139,14 @@ async fn publisher(url: String, secs: u64, disable_e2ee: bool, preview: bool) ->
                 let row = (y * stride + x0 * 4) as usize;
                 frame[row..row + 64 * 4].fill(255);
             }
-            video.push_video(&VideoFrame { width: w, height: h, stride, data: &frame, format: PixelFormat::Bgrx });
+            if nv12 {
+                bgrx_to_nv12(&frame, w, h, &mut nv12_buf);
+                video.push_video(&VideoFrame { width: w, height: h, stride: w, data: &nv12_buf, format: PixelFormat::Nv12 });
+            } else {
+                video.push_video(&VideoFrame { width: w, height: h, stride, data: &frame, format: PixelFormat::Bgrx });
+            }
             n += 1;
-            let next = start + Duration::from_secs_f64(n as f64 / 30.0);
+            let next = start + Duration::from_secs_f64(n as f64 / fps as f64);
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
         n
@@ -154,7 +188,26 @@ async fn publisher(url: String, secs: u64, disable_e2ee: bool, preview: bool) ->
     Ok(())
 }
 
-async fn subscriber(url: String, secs: u64, wrong_key: bool, disable_e2ee: bool) -> Result<()> {
+/// BT.601 limited range, top-left chroma sample (good enough for flat colour bars).
+fn bgrx_to_nv12(src: &[u8], w: u32, h: u32, dst: &mut [u8]) {
+    let (w, h) = (w as usize, h as usize);
+    let (y_plane, uv_plane) = dst.split_at_mut(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let p = &src[(y * w + x) * 4..];
+            let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            y_plane[y * w + x] = (16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)) as u8;
+            if x % 2 == 0 && y % 2 == 0 {
+                let uv = &mut uv_plane[y / 2 * w + x..];
+                uv[0] = (128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8)) as u8;
+                uv[1] = (128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)) as u8;
+            }
+        }
+    }
+}
+
+async fn subscriber(a: Args) -> Result<()> {
+    let Args { url, secs, wrong_key, disable_e2ee, pause, .. } = a;
     let key = if wrong_key { "this-is-not-the-key" } else { KEY };
     let (call, mut events) = Call::connect(&url, &token("sub"), Some(key.into())).await?;
     if disable_e2ee {
@@ -178,10 +231,37 @@ async fn subscriber(url: String, secs: u64, wrong_key: bool, disable_e2ee: bool)
     let mut peak_rss = 0;
     let mut last_bar_x = None;
     let mut moves = 0;
-    while let Ok(frame) = tokio::time::timeout_at(deadline.into(), watch.next_frame()).await {
-        let Some(frame) = frame else { break };
+    // --pause: (pause at, resume at), set once the first frame arrived.
+    let mut pause_window: Option<(Instant, Instant)> = None;
+    let (mut paused, mut frames_while_paused, mut frames_after_resume) = (false, 0u32, 0u32);
+    loop {
+        let wake = match pause_window {
+            Some((p, _)) if !paused && Instant::now() < p => p.min(deadline),
+            Some((_, r)) if paused => r.min(deadline),
+            _ => deadline,
+        };
+        let frame = match tokio::time::timeout_at(wake.into(), watch.next_frame()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) if Instant::now() >= deadline => break,
+            Err(_) => {
+                paused = !paused;
+                watch.set_video_paused(paused);
+                println!("sub: video paused: {paused}");
+                continue;
+            }
+        };
         frames += 1;
-        first.get_or_insert_with(Instant::now);
+        let now = Instant::now();
+        let t0 = *first.get_or_insert(now);
+        if pause && pause_window.is_none() {
+            pause_window = Some((t0 + Duration::from_secs(3), t0 + Duration::from_secs(6)));
+        }
+        match pause_window {
+            Some((p, _)) if paused && now > p + Duration::from_millis(500) => frames_while_paused += 1,
+            Some((_, r)) if !paused && now > r => frames_after_resume += 1,
+            _ => {}
+        }
         if (frame.width(), frame.height()) != VIEW {
             bad_size += 1;
             continue;
@@ -234,6 +314,12 @@ async fn subscriber(url: String, secs: u64, wrong_key: bool, disable_e2ee: bool)
     .await
     .unwrap_or(false);
     println!("sub: StreamEnded received: {ended}");
+    if pause {
+        println!("sub: pause: {frames_while_paused} frames while paused, {frames_after_resume} after resume");
+        if frames_while_paused > 0 || frames_after_resume < 30 {
+            bail!("pause expectations not met");
+        }
+    }
     drop(watch);
     call.leave().await;
     if wrong_key && !disable_e2ee {
@@ -252,14 +338,17 @@ async fn subscriber(url: String, secs: u64, wrong_key: bool, disable_e2ee: bool)
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::var_os("LB_NO_TUNE").is_none() {
+        media::tune_allocator();
+    }
     let a = args();
     match a.role.as_str() {
-        "pub" => publisher(a.url, a.secs, a.disable_e2ee, a.preview).await,
-        "sub" => subscriber(a.url, a.secs, a.wrong_key, a.disable_e2ee).await,
+        "pub" => publisher(a).await,
+        "sub" => subscriber(a).await,
         _ => {
-            let p = tokio::spawn(publisher(a.url.clone(), a.secs + 2, a.disable_e2ee, a.preview));
+            let p = tokio::spawn(publisher(Args { secs: a.secs + 2, ..args() }));
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let s = subscriber(a.url, a.secs, a.wrong_key, a.disable_e2ee).await;
+            let s = subscriber(a).await;
             p.await??;
             s
         }
