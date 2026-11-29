@@ -46,6 +46,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+const FILTER_BILINEAR: i32 = 2;
 const FILTER_BOX: i32 = 3;
 
 /// Scales `src` (sw x sh) into tightly packed planes `dst` (dw x dh, even dims).
@@ -95,6 +96,9 @@ pub(crate) fn scale_i420(
 pub(crate) fn scale_argb(src: &[u8], stride: u32, sw: u32, sh: u32, dst: &mut [u8], dw: u32, dh: u32) {
     assert!(src.len() >= stride as usize * (sh as usize - 1) + sw as usize * 4);
     assert!(dst.len() >= (dw * dh * 4) as usize);
+    // Box costs 1.4-2x bilinear down to 2x reduction; beyond that both cost the same and box
+    // looks better (docs/reviews/perf-media.md #3).
+    let filter = if dw * 2 >= sw && dh * 2 >= sh { FILTER_BILINEAR } else { FILTER_BOX };
     // SAFETY: buffer sizes checked above; libyuv only reads/writes inside them.
     let r = unsafe {
         ARGBScale(
@@ -106,7 +110,7 @@ pub(crate) fn scale_argb(src: &[u8], stride: u32, sw: u32, sh: u32, dst: &mut [u
             (dw * 4) as i32,
             dw as i32,
             dh as i32,
-            FILTER_BOX,
+            filter,
         )
     };
     debug_assert_eq!(r, 0);
