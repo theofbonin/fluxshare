@@ -9,9 +9,11 @@ component Card inherits Rectangle {
         HorizontalLayout {
             alignment: center;
             Rectangle {
-                width: root.card-width;
+                width: min(root.card-width, root.width - 32px);
+                border-color: Theme.border;
+                border-width: 1px;
                 background: Theme.panel;
-                border-radius: 8px;
+                border-radius: 14px;
                 @children
             }
         }
@@ -34,6 +36,7 @@ component PickRow inherits Rectangle {
         }
     }
     ta := TouchArea {
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
@@ -47,9 +50,15 @@ component AudioPicker inherits Card {
             color: Theme.text;
             font-weight: 600;
         }
-        for a in UiState.audio-apps: PickRow {
-            text: a.name;
-            clicked => { UiState.pick-audio(a.pid); }
+        if UiState.audio-apps.length > 0: ScrollView {
+            height: min(UiState.audio-apps.length * 38px - 6px, max(0px, root.height - 196px));
+            VerticalLayout {
+                spacing: 6px;
+                for a in UiState.audio-apps: PickRow {
+                    text: a.name;
+                    clicked => { UiState.pick-audio(a.pid); }
+                }
+            }
         }
         PickRow {
             text: "All apps";
@@ -77,7 +86,7 @@ component SourcePicker inherits Card {
             font-weight: 600;
         }
         ScrollView {
-            height: min(UiState.sources.length * 38px, 360px);
+            height: max(0px, min(UiState.sources.length * 38px - 6px, root.height - 120px, 360px));
             VerticalLayout {
                 spacing: 6px;
                 for src in UiState.sources: PickRow {
@@ -173,14 +182,15 @@ component VideoView inherits VerticalLayout {
                 overflow: elide;
                 horizontal-stretch: 1;
             }
-            Text {
+            if root.width >= 400px: Text {
                 text: "Volume";
                 color: Theme.muted;
                 font-size: 12px;
                 vertical-alignment: center;
             }
             Slider {
-                width: 120px;
+                accessible-label: "Volume";
+                width: 84px;
                 minimum: 0;
                 maximum: 100;
                 value <=> UiState.volume;
@@ -201,9 +211,105 @@ component VideoView inherits VerticalLayout {
 export component MainArea inherits Rectangle {
     background: Theme.surface;
     property <int> view: UiState.settings-open ? 1 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.watching != "" ? 3 : 0;
-    if view == 0: Text {
-        text: UiState.current-channel == "" ? "Pick a voice channel to join" : "Click a LIVE member to watch their stream";
-        color: Theme.muted;
+    if view == 0: VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        Rectangle {
+            height: 48px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Stream workspace";
+                    color: Theme.text;
+                    font-weight: 700;
+                    font-size: 18px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if UiState.current-channel != "": Text {
+                    text: UiState.sharing ? "● Live" : "● Connected";
+                    color: UiState.sharing ? Theme.error : Theme.ok;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: min(root.width - 40px, 440px);
+                        background: @linear-gradient(145deg, #202d46, Theme.panel);
+                        border-color: Theme.border;
+                        border-width: 1px;
+                        border-radius: 16px;
+                        VerticalLayout {
+                            padding: 24px;
+                            spacing: 12px;
+                            Rectangle {
+                                height: 38px;
+                                Rectangle {
+                                    width: 44px;
+                                    height: 30px;
+                                    x: 0;
+                                    y: 0;
+                                    border-width: 1px;
+                                    border-radius: 7px;
+                                    border-color: Theme.highlight;
+                                    background: Theme.selected;
+                                }
+                                Rectangle {
+                                    x: 21px;
+                                    y: 30px;
+                                    width: 2px;
+                                    height: 6px;
+                                    background: Theme.highlight;
+                                }
+                                Rectangle {
+                                    x: 14px;
+                                    y: 36px;
+                                    width: 16px;
+                                    height: 2px;
+                                    background: Theme.highlight;
+                                }
+                            }
+                            Text {
+                                text: UiState.current-channel == "" ? "Join a voice channel" : UiState.sharing ? "You’re sharing live" : UiState.current-channel-name;
+                                color: Theme.text;
+                                font-size: 24px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: UiState.current-channel == "" ? "Choose a channel from the sidebar to share your screen or watch a live stream." : UiState.sharing ? "You can stop sharing from the voice controls in the sidebar." : "Start sharing below, or select a live member in the sidebar to watch their stream.";
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                            if UiState.current-channel != "" && !UiState.sharing: HorizontalLayout {
+                                spacing: 8px;
+                                Button {
+                                    text: "Share screen";
+                                    primary: true;
+                                    clicked => { UiState.share-screen(); }
+                                }
+                                Button {
+                                    text: "Share window";
+                                    clicked => { UiState.share-window(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     if view == 1: SettingsView {
         width: 100%;

@@ -3,26 +3,33 @@ import { Theme } from "theme.slint";
 import { UiState, LoginStage } from "state.slint";
 
 export component LoginScreen inherits Rectangle {
-    background: Theme.bg;
+    background: @linear-gradient(135deg, #182640, Theme.bg);
     VerticalLayout {
         alignment: center;
         HorizontalLayout {
             alignment: center;
             Rectangle {
-                width: 340px;
+                width: 384px;
+                border-width: 1px;
+                border-color: Theme.border;
                 background: Theme.panel;
-                border-radius: 8px;
+                border-radius: 16px;
                 VerticalLayout {
-                    padding: 24px;
+                    padding: 28px;
                     spacing: 12px;
                     Text {
                         text: "FluxShare";
-                        font-size: 22px;
+                        font-size: 30px;
                         font-weight: 700;
                         color: Theme.text;
                         horizontal-alignment: center;
                     }
 
+                    if UiState.login-stage == LoginStage.start: Text {
+                        text: "Sign in to your Fluxer account";
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                    }
                     if UiState.login-stage == LoginStage.start: VerticalLayout {
                         spacing: 10px;
                         Button {

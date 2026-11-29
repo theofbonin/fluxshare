@@ -8,8 +8,8 @@ export { UiState }
 
 export component AppWindow inherits Window {
     title: "FluxShare";
-    preferred-width: 960px;
-    preferred-height: 600px;
+    preferred-width: 1040px;
+    preferred-height: 680px;
     min-width: 640px;
     min-height: 420px;
     background: Theme.bg;
@@ -23,7 +23,7 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         if !UiState.fullscreen: GuildBar { }
-        if !UiState.fullscreen: ChannelPanel { }
+        if !UiState.fullscreen: ChannelPanel { panel-width: root.width < 760px ? 200px : 232px; }
         MainArea {
             horizontal-stretch: 1;
         }
