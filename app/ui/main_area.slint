@@ -142,85 +142,90 @@ component ChoiceRow inherits Rectangle {
 component SettingsView inherits Card {
     card-width: 360px;
     VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-        Text {
-            text: "Settings";
-            color: Theme.text;
-            font-size: 16px;
-            font-weight: 600;
-        }
-        Text {
-            text: "Stream quality";
-            color: Theme.muted;
-            font-size: 12px;
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            for q[i] in ["720p30", "1080p30", "1080p60"]: Button {
-                text: q;
-                primary: UiState.quality == i;
+      ScrollView {
+        height: min(settings-body.preferred-height, root.height - 32px);
+        settings-body := VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Text {
+                text: "Settings";
+                color: Theme.text;
+                font-size: 16px;
+                font-weight: 600;
+            }
+            Text {
+                text: "Stream quality";
+                color: Theme.muted;
+                font-size: 12px;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for q[i] in ["720p30", "1080p30", "1080p60"]: Button {
+                    text: q;
+                    primary: UiState.quality == i;
+                    clicked => {
+                        UiState.quality = i;
+                        UiState.set-quality(i);
+                    }
+                }
+            }
+            Text {
+                text: "Encoder";
+                color: Theme.muted;
+                font-size: 12px;
+            }
+            ChoiceRow {
+                title: "VP8";
+                note: "Works with every viewer. Uses the most CPU and memory.";
+                selected: UiState.encoder == 0;
                 clicked => {
-                    UiState.quality = i;
-                    UiState.set-quality(i);
+                    UiState.encoder = 0;
+                    UiState.set-encoder(0);
+                }
+            }
+            ChoiceRow {
+                title: "H.264";
+                note: "About a third less CPU and memory than VP8. Falls back to VP8 if a viewer can’t play it.";
+                selected: UiState.encoder == 1;
+                clicked => {
+                    UiState.encoder = 1;
+                    UiState.set-encoder(1);
+                }
+            }
+            if UiState.nvenc-available: ChoiceRow {
+                title: "H.264 on the NVIDIA GPU";
+                note: "Lowest CPU use. Takes about 170 MB more memory while sharing.";
+                selected: UiState.encoder == 2;
+                clicked => {
+                    UiState.encoder = 2;
+                    UiState.set-encoder(2);
+                }
+            }
+            CheckBox {
+                text: "Choose window audio manually";
+                checked <=> UiState.manual-window-audio;
+                toggled => { UiState.set-manual-window-audio(self.checked); }
+            }
+            Text {
+                text: "Signed in as " + UiState.user-name;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Button {
+                    text: "Log out";
+                    clicked => { UiState.pending-confirmation = ConfirmationAction.logout; }
+                }
+                Button {
+                    text: "Done";
+                    primary: true;
+                    clicked => { UiState.settings-open = false; }
                 }
             }
         }
-        Text {
-            text: "Encoder";
-            color: Theme.muted;
-            font-size: 12px;
-        }
-        ChoiceRow {
-            title: "VP8";
-            note: "Works with every viewer. Uses the most CPU and memory.";
-            selected: UiState.encoder == 0;
-            clicked => {
-                UiState.encoder = 0;
-                UiState.set-encoder(0);
-            }
-        }
-        ChoiceRow {
-            title: "H.264";
-            note: "About a third less CPU and memory than VP8. Falls back to VP8 if a viewer can’t play it.";
-            selected: UiState.encoder == 1;
-            clicked => {
-                UiState.encoder = 1;
-                UiState.set-encoder(1);
-            }
-        }
-        if UiState.nvenc-available: ChoiceRow {
-            title: "H.264 on the NVIDIA GPU";
-            note: "Lowest CPU use. Takes about 170 MB more memory while sharing.";
-            selected: UiState.encoder == 2;
-            clicked => {
-                UiState.encoder = 2;
-                UiState.set-encoder(2);
-            }
-        }
-        CheckBox {
-            text: "Choose window audio manually";
-            checked <=> UiState.manual-window-audio;
-            toggled => { UiState.set-manual-window-audio(self.checked); }
-        }
-        Text {
-            text: "Signed in as " + UiState.user-name;
-            color: Theme.muted;
-            font-size: 12px;
-            overflow: elide;
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            Button {
-                text: "Log out";
-                clicked => { UiState.pending-confirmation = ConfirmationAction.logout; }
-            }
-            Button {
-                text: "Done";
-                primary: true;
-                clicked => { UiState.settings-open = false; }
-            }
-        }
+      }
     }
 }
 

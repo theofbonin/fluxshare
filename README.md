@@ -2,7 +2,10 @@
 
 A minimal, low-memory native client for [Fluxer](https://fluxer.com) focused on screen sharing:
 log in, pick a server and voice channel, share your screen or a window (with one app's audio),
-and watch other people's streams. Rust + Slint (software renderer) + LiveKit. ~30 MB RSS idle.
+and watch other people's streams. Rust + Slint (software renderer) + LiveKit. ~25 MB RSS idle.
+
+Settings: stream quality (720p30 / 1080p30 / 1080p60), encoder (VP8, H.264, or H.264 on an NVIDIA
+GPU on Linux), manual window-audio picker, and an optional preview of your own stream.
 
 ## Install
 
@@ -36,7 +39,9 @@ Then:
 cargo build --release -p fluxshare     # target/release/fluxshare
 ```
 
-Build without `CUDA_HOME` set (see `crates/media/README.md`: NVDEC costs +150 MB RSS).
+Optional NVIDIA encoder (Linux): put just the CUDA headers in `~/.local/cuda/include` (or set
+`CUDA_HOME`) before building. It is loaded only while sharing with that encoder selected; without
+the headers the option is simply hidden. See `crates/media/README.md`.
 
 ## Run
 
@@ -107,7 +112,7 @@ bundle; Windows .exe via `cargo xwin`), then upload with
 ## Known limitations
 
 - Linux tested on GNOME/Wayland. Windows support is new and not yet tested on real hardware.
-- Publishes VP8 only (software encode); watches VP8/H.264 streams.
+- Publishes VP8 or H.264 (NVIDIA hardware encoding on Linux only); watches VP8/H.264 streams.
 - Channels pinned to P2P calls are not supported (shown as "P2P, unsupported").
 - Window shares on Linux: the portal does not say which app owns the window, so the audio app is guessed (or picked manually).
 - Quality presets above 720p30 are not checked against your Fluxer plan (official clients cap free accounts at 720p30).
