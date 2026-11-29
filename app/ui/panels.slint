@@ -2,6 +2,33 @@ import { Button, CheckBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiState, GuildItem, ChannelItem, MemberItem, ConfirmationAction } from "state.slint";
 
+// Square icon button with the icon centered and even padding on all sides.
+component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    callback clicked();
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: ta.pressed ? Theme.selected : ta.has-hover ? Theme.selected.darker(0.2) : Theme.surface;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    Image {
+        source: root.icon;
+        width: 18px;
+        height: 18px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component GuildIcon inherits Rectangle {
     in property <GuildItem> guild;
     property <bool> selected: UiState.selected-guild == guild.id;
@@ -138,11 +165,9 @@ component VoicePanel inherits Rectangle {
                     overflow: elide;
                 }
             }
-            Button {
-                width: 32px;
-                height: 32px;
+            IconButton {
                 icon: @image-url("icons/leave-call.svg");
-                accessible-label: "Leave voice channel";
+                label: "Leave voice channel";
                 clicked => { UiState.pending-confirmation = ConfirmationAction.leave-channel; }
             }
         }
@@ -254,11 +279,9 @@ export component ChannelPanel inherits Rectangle {
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
-                Button {
-                    width: 32px;
-                    height: 32px;
+                IconButton {
                     icon: @image-url("icons/settings.svg");
-                    accessible-label: "Settings";
+                    label: "Settings";
                     clicked => { UiState.settings-open = !UiState.settings-open; }
                 }
             }
