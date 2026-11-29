@@ -33,6 +33,7 @@ use spa::pod::{
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 
 use super::egl::{self, Egl, Plane};
+use super::syncobj::SyncObj;
 use crate::{Frame, SourceKind};
 
 /// A screen or window chosen in the portal picker. Dropping it (or `stop`) ends the cast.
@@ -289,6 +290,10 @@ struct State {
     modifier: Option<u64>,
     /// Readback target for DMA-BUF frames when the cursor is embedded (reused).
     readback: Vec<u8>,
+    /// Explicit sync (`SPA_META_SyncTimeline`) for DMA-BUF; `None` = not offered.
+    sync: Option<SyncObj>,
+    /// Last release point signaled per syncobj fd (cursor-only buffers repeat the old one).
+    released: Vec<(i32, u64)>,
 }
 
 impl State {
@@ -320,6 +325,8 @@ impl State {
             modifiers: vec![(VideoFormat::BGRx, Vec::new()), (VideoFormat::BGRA, Vec::new())],
             modifier: None,
             readback: Vec::new(),
+            sync: None,
+            released: Vec::new(),
         }
     }
 
@@ -336,6 +343,10 @@ impl State {
                 }
                 tracing::debug!("DMA-BUF modifiers: {:x?}", self.modifiers);
                 self.egl = Some(e);
+                match SyncObj::open() {
+                    Ok(s) => self.sync = Some(s),
+                    Err(e) => tracing::info!("DMA-BUF explicit sync unavailable: {e:#}"),
+                }
             }
             Err(e) => tracing::info!("DMA-BUF capture unavailable, using SHM: {e:#}"),
         }
@@ -344,6 +355,7 @@ impl State {
     /// Stop offering DMA-BUF and free the GL context.
     fn disable_dmabuf(&mut self) {
         self.egl = None;
+        self.sync = None;
         for (_, mods) in &mut self.modifiers {
             mods.clear();
         }
@@ -653,10 +665,8 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
     } else {
         (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr)
     };
-    let buffers = Object {
-        type_: SpaTypes::ObjectParamBuffers.as_raw(),
-        id: ParamType::Buffers.as_raw(),
-        properties: vec![
+    let buffers = |explicit_sync: bool| {
+        let mut properties = vec![
             Property {
                 key: spa::sys::SPA_PARAM_BUFFERS_dataType,
                 flags: PropertyFlags::empty(),
@@ -677,7 +687,20 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
                     ChoiceEnum::Range { default: 3, min: 2, max: 4 },
                 ))),
             },
-        ],
+        ];
+        if explicit_sync {
+            // Matches the producer's Buffers param that adds the two syncobj data blocks.
+            properties.push(Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_metaType,
+                flags: PropertyFlags::MANDATORY,
+                value: Value::Int(1 << spa::sys::SPA_META_SyncTimeline),
+            });
+        }
+        Object {
+            type_: SpaTypes::ObjectParamBuffers.as_raw(),
+            id: ParamType::Buffers.as_raw(),
+            properties,
+        }
     };
     // Cursor position/bitmap as metadata (only filled when the portal cursor mode is METADATA).
     let meta = Object {
@@ -703,12 +726,35 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
             },
         ],
     };
-    let (Ok(buffers), Ok(meta)) = (serialize(buffers), serialize(meta)) else {
+    let mut objs = Vec::new();
+    st.released.clear();
+    if st.modifier.is_some() && st.sync.is_some() {
+        // Explicit sync first (the producer only uses it if it supports it), plain buffers second.
+        objs.push(buffers(true));
+        objs.push(Object {
+            type_: SpaTypes::ObjectParamMeta.as_raw(),
+            id: ParamType::Meta.as_raw(),
+            properties: vec![
+                Property {
+                    key: spa::sys::SPA_PARAM_META_type,
+                    flags: PropertyFlags::empty(),
+                    value: Value::Id(Id(spa::sys::SPA_META_SyncTimeline)),
+                },
+                Property {
+                    key: spa::sys::SPA_PARAM_META_size,
+                    flags: PropertyFlags::empty(),
+                    value: Value::Int(size_of::<spa::sys::spa_meta_sync_timeline>() as i32),
+                },
+            ],
+        });
+    }
+    objs.push(buffers(false));
+    objs.push(meta);
+    let Ok(bytes) = objs.into_iter().map(serialize).collect::<Result<Vec<_>>>() else {
         return;
     };
-    if let (Some(buffers), Some(meta)) = (Pod::from_bytes(&buffers), Pod::from_bytes(&meta))
-        && let Err(e) = stream.update_params(&mut [buffers, meta])
-    {
+    let mut params: Vec<&Pod> = bytes.iter().filter_map(|b| Pod::from_bytes(b)).collect();
+    if let Err(e) = stream.update_params(&mut params) {
         tracing::warn!("update_params failed: {e}");
     }
 }
@@ -757,7 +803,8 @@ fn drm_fourcc(fmt: VideoFormat) -> u32 {
 /// Where the newest video frame of a `process` call is.
 enum Video<'a> {
     Shm(&'a [u8], u32, u8),
-    Dma([Plane; 4], usize),
+    /// Planes, plane count, explicit-sync acquire (syncobj fd, point).
+    Dma([Plane; 4], usize, Option<(i32, u64)>),
 }
 
 fn process(stream: &pw::stream::Stream, st: &mut State) {
@@ -793,7 +840,16 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
     let bgra = st.info.format() == VideoFormat::BGRA;
     // DMA-BUF: read back into our own memory, then treat it like a mapped SHM buffer.
     let mut dma_target = None;
-    if let Some(Video::Dma(planes, n)) = &video {
+    // Explicit sync: wait until the compositor's rendering into the buffer is done. If it
+    // isn't in time, drop the frame rather than send a half-drawn one.
+    let ready = match (&video, &st.sync) {
+        (Some(Video::Dma(_, _, Some((fd, point)))), Some(sync)) => sync
+            .wait(*fd, *point, Duration::from_millis(100))
+            .inspect_err(|e| tracing::warn!("DMA-BUF frame dropped: {e:#}"))
+            .is_ok(),
+        _ => true,
+    };
+    if let (Some(Video::Dma(planes, n, _)), true) = (&video, ready) {
         let stride = s.width * 4;
         let buf = if has_meta { &mut st.last } else { &mut st.readback };
         buf.resize(stride as usize * s.height as usize, 0);
@@ -835,8 +891,10 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
                 (st.on_frame)(&Frame { width: s.width, height: s.height, stride, data, bgra });
             }
         }
-        (Some(Video::Dma(..)), Some(stride)) => {
-            st.buffer_type.store(BUF_DMABUF, Ordering::Relaxed);
+        (Some(Video::Dma(_, _, acquire)), Some(stride)) => {
+            if st.buffer_type.swap(BUF_DMABUF, Ordering::Relaxed) != BUF_DMABUF {
+                tracing::debug!("DMA-BUF frames, explicit sync: {}", acquire.is_some());
+            }
             if has_meta {
                 st.saved = None;
                 st.last_dims = Some((s.width, s.height, stride, bgra));
@@ -856,11 +914,64 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
             }
         }
     }
-    for &b in &st.bufs {
+    for i in 0..st.bufs.len() {
+        let b = st.bufs[i];
+        // SAFETY: dequeued above; we are done reading it (glReadPixels is synchronous).
+        unsafe { release(st, (*b).buffer) };
         // SAFETY: dequeued from this stream above.
         unsafe { stream.queue_raw_buffer(b) };
     }
     st.bufs.clear();
+}
+
+/// Explicit sync: signal the buffer's release point so the compositor may reuse it.
+///
+/// # Safety
+/// `sb` must be null or a valid buffer that is still dequeued.
+unsafe fn release(st: &mut State, sb: *const spa::sys::spa_buffer) {
+    let Some(sync) = &st.sync else { return };
+    if sb.is_null() {
+        return;
+    }
+    let Some(m) = (unsafe { find_meta(sb, spa::sys::SPA_META_SyncTimeline) }) else {
+        return;
+    };
+    let Some(fd) = (unsafe { syncobj_fd(sb, 1) }) else {
+        return;
+    };
+    if m.len() < size_of::<spa::sys::spa_meta_sync_timeline>() {
+        return;
+    }
+    // SAFETY: length checked; plain integers.
+    let t = unsafe { std::ptr::read_unaligned(m.as_ptr().cast::<spa::sys::spa_meta_sync_timeline>()) };
+    let point = t.release_point;
+    let last = st.released.iter_mut().find(|(f, _)| *f == fd);
+    if point == 0 || last.as_ref().is_some_and(|(_, p)| *p >= point) {
+        return; // nothing new to release (e.g. a cursor-only buffer)
+    }
+    if let Err(e) = sync.signal(fd, point) {
+        tracing::warn!("explicit sync release failed: {e:#}");
+        return;
+    }
+    match last {
+        Some(l) => l.1 = point,
+        None => st.released.push((fd, point)),
+    }
+}
+
+/// The syncobj fd `from_end` data blocks from the end (1 = release, 2 = acquire), if the buffer
+/// carries explicit-sync blocks.
+///
+/// # Safety
+/// `sb` must be a valid buffer that is still dequeued.
+unsafe fn syncobj_fd(sb: *const spa::sys::spa_buffer, from_end: usize) -> Option<i32> {
+    let sb = unsafe { &*sb };
+    let n = sb.n_datas as usize;
+    if sb.datas.is_null() || n < 3 {
+        return None;
+    }
+    let d = unsafe { &*sb.datas.add(n - from_end) };
+    (d.type_ == spa::sys::SPA_DATA_SyncObj).then_some(d.fd as i32)
 }
 
 /// The bytes of metadata `ty` of a buffer.
@@ -900,12 +1011,21 @@ unsafe fn video_data<'a>(sb: *const spa::sys::spa_buffer, info: &VideoInfoRaw) -
     let ty = datas[0].type_();
     if ty == spa::buffer::DataType::DmaBuf {
         let mut planes = [Plane { fd: -1, offset: 0, stride: 0 }; 4];
-        let n = datas.len().min(4);
+        // Explicit sync appends two syncobj blocks after the planes.
+        let n = datas.iter().take(4).take_while(|d| d.type_() == spa::buffer::DataType::DmaBuf).count();
         for (p, d) in planes.iter_mut().zip(&datas[..n]) {
             let c = d.chunk();
             *p = Plane { fd: d.fd() as _, offset: c.offset(), stride: c.stride().max(0) as u32 };
         }
-        return Some(Video::Dma(planes, n));
+        let acquire = unsafe { find_meta(sb, spa::sys::SPA_META_SyncTimeline) }
+            .filter(|m| m.len() >= size_of::<spa::sys::spa_meta_sync_timeline>())
+            .zip(unsafe { syncobj_fd(sb, 2) })
+            .map(|(m, fd)| {
+                // SAFETY: length checked; plain integers.
+                let t = unsafe { std::ptr::read_unaligned(m.as_ptr().cast::<spa::sys::spa_meta_sync_timeline>()) };
+                (fd, t.acquire_point)
+            });
+        return Some(Video::Dma(planes, n, acquire));
     }
     let ty = match ty {
         spa::buffer::DataType::MemFd => BUF_MEMFD,

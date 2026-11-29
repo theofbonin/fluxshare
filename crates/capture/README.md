@@ -64,6 +64,13 @@ blits on the GPU; we do the readback on our capture thread (`linux/egl.rs`):
 - Fallback to SHM, automatically: no EGL/GBM, missing extensions, no common modifier, or an
   import failure (that modifier is dropped and the stream renegotiated; none left = SHM). The
   GL context is freed when SHM is negotiated. `FLUXSHARE_NO_DMABUF=1` forces SHM.
+- Explicit sync (`linux/syncobj.rs`): if the render node has DRM timeline syncobjs, we also
+  offer `SPA_META_SyncTimeline` (mutter >= 48 uses it when its GPU supports it). Before the
+  readback we wait (CPU, max 100 ms, else the frame is dropped) for the buffer's acquire point;
+  after it we signal the release point of every dequeued buffer. Why: NVIDIA has no implicit
+  sync and mutter only flushes before queueing, so ~2/3 of frames arrived before mutter's GPU
+  work had finished (measured, RTX 4070): viewers saw black blocks. `FLUXSHARE_NO_EXPLICIT_SYNC=1`
+  disables it. See `docs/black-artifacts.md`.
 - Memory: glvnd loads every EGL vendor and Debian's libEGL_mesa pulls in libgallium + libLLVM
   (~48 MB) even on NVIDIA, so for an `nvidia` render node we set
   `__EGL_VENDOR_LIBRARY_FILENAMES` to NVIDIA's vendor file while libEGL initialises (removed

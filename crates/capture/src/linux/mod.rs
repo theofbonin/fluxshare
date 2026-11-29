@@ -1,5 +1,6 @@
 mod audio;
 mod egl;
+mod syncobj;
 mod video;
 
 pub use audio::{
