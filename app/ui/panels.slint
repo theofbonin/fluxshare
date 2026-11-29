@@ -1,6 +1,6 @@
 import { Button, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { UiState, GuildItem, ChannelItem, MemberItem } from "state.slint";
+import { UiState, GuildItem, ChannelItem, MemberItem, ConfirmationAction } from "state.slint";
 
 component GuildIcon inherits Rectangle {
     in property <GuildItem> guild;
@@ -143,7 +143,7 @@ component VoicePanel inherits Rectangle {
                 height: 32px;
                 icon: @image-url("icons/leave-call.svg");
                 accessible-label: "Leave voice channel";
-                clicked => { UiState.leave(); }
+                clicked => { UiState.pending-confirmation = ConfirmationAction.leave-channel; }
             }
         }
         if !UiState.sharing: VerticalLayout {

@@ -1,5 +1,6 @@
+import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { UiState } from "state.slint";
+import { UiState, ConfirmationAction } from "state.slint";
 import { LoginScreen } from "login.slint";
 import { GuildBar, ChannelPanel } from "panels.slint";
 import { MainArea } from "main_area.slint";
@@ -26,6 +27,77 @@ export component AppWindow inherits Window {
         if !UiState.fullscreen: ChannelPanel { panel-width: root.width < 760px ? 200px : 232px; }
         MainArea {
             horizontal-stretch: 1;
+        }
+    }
+
+    property <ConfirmationAction> pending-confirmation: UiState.pending-confirmation;
+    changed pending-confirmation => {
+        if (root.pending-confirmation != ConfirmationAction.none) {
+            confirmation.show();
+        }
+    }
+
+    confirmation := PopupWindow {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        close-policy: no-auto-close;
+        forward-focus: cancel;
+        Rectangle {
+            background: #090d16bb;
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 360px;
+                        background: Theme.panel;
+                        border-color: Theme.border;
+                        border-width: 1px;
+                        border-radius: 14px;
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 12px;
+                            Text {
+                                text: root.pending-confirmation == ConfirmationAction.logout ? "Log out of FluxShare?" : "Leave the voice channel?";
+                                color: Theme.text;
+                                font-weight: 700;
+                                font-size: 18px;
+                            }
+                            Text {
+                                text: root.pending-confirmation == ConfirmationAction.logout ? "You’ll need to sign in again to use FluxShare." : "You’ll disconnect from this call.";
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                spacing: 8px;
+                                cancel := Button {
+                                    text: "Cancel";
+                                    primary: true;
+                                    clicked => {
+                                        confirmation.close();
+                                        UiState.pending-confirmation = ConfirmationAction.none;
+                                    }
+                                }
+                                Button {
+                                    text: root.pending-confirmation == ConfirmationAction.logout ? "Log out" : "Leave channel";
+                                    clicked => {
+                                        confirmation.close();
+                                        if (root.pending-confirmation == ConfirmationAction.logout) {
+                                            UiState.logout();
+                                        } else if (root.pending-confirmation == ConfirmationAction.leave-channel && UiState.current-channel != "") {
+                                            UiState.leave();
+                                        }
+                                        UiState.pending-confirmation = ConfirmationAction.none;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

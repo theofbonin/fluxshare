@@ -6,7 +6,11 @@ export struct SourceItem { id: string, title: string }
 export enum LoginStage { start, browser, mfa }
 
 // Single shared state + callbacks; Rust drives it from src/ui.rs.
+export enum ConfirmationAction { none, leave-channel, logout }
+
 export global UiState {
+    in-out property <ConfirmationAction> pending-confirmation;
+
     // login
     in-out property <bool> logged-in;
     in-out property <LoginStage> login-stage;

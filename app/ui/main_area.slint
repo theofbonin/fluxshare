@@ -1,6 +1,6 @@
 import { Button, CheckBox, ScrollView, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { UiState } from "state.slint";
+import { UiState, ConfirmationAction } from "state.slint";
 
 component Card inherits Rectangle {
     in property <length> card-width: 320px;
@@ -143,7 +143,7 @@ component SettingsView inherits Card {
             spacing: 6px;
             Button {
                 text: "Log out";
-                clicked => { UiState.logout(); }
+                clicked => { UiState.pending-confirmation = ConfirmationAction.logout; }
             }
             Button {
                 text: "Done";
