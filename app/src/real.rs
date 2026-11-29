@@ -890,7 +890,7 @@ impl State {
             Quality::P1080_30 => 4_500_000,
             Quality::P1080_60 => 6_000_000,
         };
-        let opts = ShareOptions { width, height, fps, max_bitrate, with_audio: !matches!(audio_src, AudioSrc::None) };
+        let opts = ShareOptions { width, height, fps, max_bitrate, with_audio: !matches!(audio_src, AudioSrc::None), ..Default::default() };
         let handle = match call.start_share(opts).await {
             Ok(h) => h,
             Err(e) => return self.ui.send(Ev::Error(format!("Could not publish the stream: {e:#}"))),

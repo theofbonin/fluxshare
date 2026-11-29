@@ -1,12 +1,12 @@
-//! Publishing: screen-share video (BGRx/BGRA → I420 → VP8) and optional screen-share audio.
+//! Publishing: screen-share video (BGRx/BGRA → I420 → VP8/H.264) and optional screen-share audio.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use futures_util::FutureExt;
-use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoding};
+use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding};
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -14,6 +14,7 @@ use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::native::yuv_helper;
 use livekit::webrtc::prelude::{I420Buffer, VideoRotation};
 use livekit::webrtc::rtp_parameters::DegradationPreference;
+use livekit::webrtc::stats::RtcStats;
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
 use tokio::sync::Notify;
@@ -44,12 +45,111 @@ pub struct ShareOptions {
     pub max_bitrate: u64,
     /// Also publish a screen-share audio track fed by [`ShareHandle::push_audio`].
     pub with_audio: bool,
+    /// Wanted video encoder. Falls back to VP8 when unavailable; [`ShareHandle::encoder`] tells
+    /// which one is really used.
+    pub encoder: Encoder,
 }
 
 impl Default for ShareOptions {
-    /// Fluxer's free tier: 720p30.
+    /// Fluxer's free tier: 720p30, VP8.
     fn default() -> Self {
-        Self { width: 1280, height: 720, fps: 30, max_bitrate: 0, with_audio: false }
+        Self { width: 1280, height: 720, fps: 30, max_bitrate: 0, with_audio: false, encoder: Encoder::Vp8 }
+    }
+}
+
+/// Screen-share video encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encoder {
+    /// libvpx VP8 in software. Every viewer decodes it.
+    #[default]
+    Vp8,
+    /// OpenH264 in software (inside libwebrtc). Constrained Baseline, packetization-mode 1.
+    H264,
+    /// NVIDIA NVENC H.264 (Linux only, see [`nvenc_available`]). The CUDA context exists only
+    /// while such a share runs.
+    Nvenc,
+}
+
+impl Encoder {
+    pub fn label(self) -> &'static str {
+        match self {
+            Encoder::Vp8 => "VP8 (software)",
+            Encoder::H264 => "H.264 (software)",
+            Encoder::Nvenc => "H.264 (NVIDIA)",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Encoder::H264,
+            2 => Encoder::Nvenc,
+            _ => Encoder::Vp8,
+        }
+    }
+
+    /// From libwebrtc's `encoderImplementation` stat (e.g. "libvpx", "OpenH264",
+    /// "NVIDIA H264 Encoder", possibly wrapped as "SimulcastEncoderAdapter (...)").
+    fn from_implementation(name: &str) -> Option<Self> {
+        if name.contains("NVIDIA") {
+            Some(Encoder::Nvenc)
+        } else if name.contains("OpenH264") {
+            Some(Encoder::H264)
+        } else if name.contains("libvpx") {
+            Some(Encoder::Vp8)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether [`Encoder::Nvenc`] can be offered: NVENC compiled in (Linux, `cuda.h` at build time)
+/// and the NVIDIA kernel driver loaded. Cheap: touches no CUDA. The real probe runs when such
+/// a share starts (falls back to VP8 if it fails).
+pub fn nvenc_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: no arguments, returns a compile-time constant.
+        let compiled = unsafe { nvenc::fluxshare_nvenc_compiled() };
+        compiled && std::path::Path::new("/proc/driver/nvidia/version").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+#[cfg(target_os = "linux")]
+mod nvenc {
+    // Our webrtc-sys patch (vendor/webrtc-sys/src/video_encoder_factory.cpp).
+    unsafe extern "C" {
+        pub(super) fn fluxshare_nvenc_compiled() -> bool;
+        pub(super) fn fluxshare_nvenc_probe() -> bool;
+        pub(super) fn fluxshare_nvenc_enable(on: bool);
+    }
+
+    /// While alive, libwebrtc's encoder factory offers NVENC (otherwise it never touches CUDA).
+    pub(super) struct Guard(());
+
+    impl Guard {
+        /// Probes NVENC (cuInit + a throwaway session, once per process) and enables it.
+        pub(super) fn acquire() -> Option<Guard> {
+            if !super::nvenc_available() {
+                return None;
+            }
+            // SAFETY: plain calls into our C++ patch; thread-safe (function-local static, atomic).
+            unsafe {
+                if !fluxshare_nvenc_probe() {
+                    return None;
+                }
+                fluxshare_nvenc_enable(true);
+            }
+            Some(Guard(()))
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: balances the enable in `acquire`.
+            unsafe { fluxshare_nvenc_enable(false) }
+        }
     }
 }
 
@@ -97,6 +197,9 @@ pub(crate) struct Published {
     video: TrackSid,
     audio: Option<TrackSid>,
     viewer_poll: tokio::task::AbortHandle,
+    /// Dropped after unpublishing: no new NVENC encoders after that.
+    #[cfg(target_os = "linux")]
+    _nvenc: Option<nvenc::Guard>,
 }
 
 impl Published {
@@ -111,8 +214,29 @@ impl Published {
     }
 }
 
-pub(crate) async fn publish(room: &Room, opts: ShareOptions) -> Result<(Published, ShareHandle)> {
+/// `h264_ok`: every viewer that advertised its codecs can decode H.264.
+pub(crate) async fn publish(room: &Room, opts: ShareOptions, h264_ok: bool) -> Result<(Published, ShareHandle)> {
     let fps = opts.fps.max(1);
+    let mut encoder = opts.encoder;
+    if encoder != Encoder::Vp8 && !h264_ok {
+        tracing::warn!("a participant cannot decode H.264; sharing in VP8");
+        encoder = Encoder::Vp8;
+    }
+    #[cfg(target_os = "linux")]
+    let nvenc_guard = if encoder == Encoder::Nvenc { nvenc::Guard::acquire() } else { None };
+    #[cfg(target_os = "linux")]
+    let nvenc_ok = nvenc_guard.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let nvenc_ok = false;
+    if encoder == Encoder::Nvenc && !nvenc_ok {
+        tracing::warn!("NVENC unavailable; sharing in VP8");
+        encoder = Encoder::Vp8;
+    }
+    let (video_codec, video_encoder) = match encoder {
+        Encoder::Vp8 => (VideoCodec::VP8, VideoEncoderBackend::Auto),
+        Encoder::H264 => (VideoCodec::H264, VideoEncoderBackend::Software),
+        Encoder::Nvenc => (VideoCodec::H264, VideoEncoderBackend::Nvenc),
+    };
     let max_bitrate =
         if opts.max_bitrate == 0 { default_bitrate(opts.width, opts.height, fps) } else { opts.max_bitrate };
     let lp = room.local_participant();
@@ -125,7 +249,8 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions) -> Result<(Publishe
             TrackPublishOptions {
                 source: TrackSource::Screenshare,
                 stream: "screen_share".into(),
-                video_codec: VideoCodec::VP8,
+                video_codec,
+                video_encoder,
                 simulcast: false,
                 video_encoding: Some(VideoEncoding { max_bitrate, max_framerate: fps as f64 }),
                 degradation_preference: Some(DegradationPreference::MaintainResolution),
@@ -173,10 +298,11 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions) -> Result<(Publishe
     }
 
     tracing::info!(
-        "sharing {}x{} @{fps} fps, {} kbps, audio: {}",
+        "sharing {}x{} @{fps} fps, {} kbps, {}, audio: {}",
         opts.width,
         opts.height,
         max_bitrate / 1000,
+        encoder.label(),
         audio.is_some()
     );
     let handle = ShareHandle {
@@ -190,18 +316,45 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions) -> Result<(Publishe
             audio_state: Mutex::new(AudioState { buf: [0; CHUNK], len: 0 }),
             preview: Arc::default(),
             viewers: tokio::sync::watch::Sender::new(true),
+            encoder: AtomicU8::new(encoder as u8),
         }),
     };
     let viewer_poll = tokio::spawn(poll_viewers(Arc::downgrade(&handle.inner), track)).abort_handle();
-    Ok((Published { video: video_pub.sid(), audio: audio_sid, viewer_poll }, handle))
+    let published = Published {
+        video: video_pub.sid(),
+        audio: audio_sid,
+        viewer_poll,
+        #[cfg(target_os = "linux")]
+        _nvenc: nvenc_guard,
+    };
+    Ok((published, handle))
 }
 
 /// With dynacast the SFU turns our only encoding off while nobody subscribes. Mirror that into
 /// `ShareInner::viewers` so `push_video` can skip its work (and the app can pause capture).
+/// Also reads the encoder actually in use from the stats (libwebrtc may fall back), every 2 s
+/// until known, then every 10 s.
 async fn poll_viewers(inner: std::sync::Weak<ShareInner>, track: LocalVideoTrack) {
     let mut tick = tokio::time::interval(VIEWER_POLL);
+    let (mut n, mut known) = (0u32, false);
     loop {
         tick.tick().await;
+        n += 1;
+        if n % if known { 20 } else { 4 } == 0 {
+            let implementation = track.get_stats().await.ok().and_then(|stats| {
+                stats.into_iter().find_map(|s| match s {
+                    RtcStats::OutboundRtp(o) => Encoder::from_implementation(&o.outbound.encoder_implementation),
+                    _ => None,
+                })
+            });
+            if let Some(e) = implementation {
+                known = true;
+                let Some(inner) = inner.upgrade() else { break };
+                if inner.encoder.swap(e as u8, Ordering::Relaxed) != e as u8 {
+                    tracing::info!("screen share encoder: {}", e.label());
+                }
+            }
+        }
         let Some(inner) = inner.upgrade() else { break };
         let layers = track.publishing_layers();
         // No layers = no sender (yet / any more): unknown, assume watched.
@@ -235,6 +388,8 @@ struct ShareInner {
     preview: Arc<PreviewShared>,
     /// Whether anyone subscribes to our screen-share video (see `poll_viewers`).
     viewers: tokio::sync::watch::Sender<bool>,
+    /// `Encoder` as u8: the one in use (see `poll_viewers`).
+    encoder: AtomicU8,
 }
 
 /// Self-preview tap. Idle (one atomic load per pushed frame) unless a [`PreviewHandle`] exists.
@@ -359,6 +514,12 @@ struct AudioState {
 }
 
 impl ShareHandle {
+    /// The encoder in use: the requested one, or VP8 if it was unavailable. Corrected from the
+    /// encoder stats a few seconds into the share if libwebrtc fell back on its own.
+    pub fn encoder(&self) -> Encoder {
+        Encoder::from_u8(self.inner.encoder.load(Ordering::Relaxed))
+    }
+
     /// Converts the frame to I420 (scaling down if needed) and hands it to the encoder.
     /// Frames arriving faster than the configured fps are dropped before any work, and while
     /// nobody watches (see [`ShareHandle::has_viewers`]) only one frame per second is sent.

@@ -14,11 +14,17 @@ const SELECT_PROTOCOL: u64 = 1;
 pub(crate) struct Negotiation {
     message: Vec<u8>,
     answered: Mutex<HashSet<String>>,
+    /// Identities whose op 1 says they cannot decode H.264.
+    no_h264: Mutex<HashSet<String>>,
 }
 
 impl Negotiation {
     pub(crate) fn new() -> Self {
-        Self { message: select_protocol(&format!("rtc_{}", uuid_v4())), answered: Mutex::default() }
+        Self {
+            message: select_protocol(&format!("rtc_{}", uuid_v4())),
+            answered: Mutex::default(),
+            no_h264: Mutex::default(),
+        }
     }
 
     /// Sends our op 1 (on connect, participant-active, reconnected).
@@ -43,6 +49,11 @@ impl Negotiation {
         if msg["op"].as_u64() != Some(SELECT_PROTOCOL) {
             return;
         }
+        if decodes_h264(&msg) {
+            self.no_h264.lock().unwrap().remove(identity);
+        } else {
+            self.no_h264.lock().unwrap().insert(identity.to_owned());
+        }
         if self.answered.lock().unwrap().insert(identity.to_owned()) {
             self.announce(room).await;
         }
@@ -50,7 +61,21 @@ impl Negotiation {
 
     pub(crate) fn forget(&self, identity: &str) {
         self.answered.lock().unwrap().remove(identity);
+        self.no_h264.lock().unwrap().remove(identity);
     }
+
+    /// Whether every participant that advertised its codecs can decode H.264 (silent ones are
+    /// assumed to: Fluxer itself treats them as h264/vp9/vp8-capable).
+    pub(crate) fn everyone_decodes_h264(&self) -> bool {
+        self.no_h264.lock().unwrap().is_empty()
+    }
+}
+
+/// Whether an op 1 advertises H.264 decoding (no codec list at all: assume yes).
+fn decodes_h264(msg: &Value) -> bool {
+    msg["d"]["codecs"].as_array().is_none_or(|codecs| {
+        codecs.iter().any(|c| c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("h264")) && c["decode"] == true)
+    })
 }
 
 fn select_protocol(rtc_connection_id: &str) -> Vec<u8> {
@@ -58,7 +83,7 @@ fn select_protocol(rtc_connection_id: &str) -> Vec<u8> {
     const VIDEO: [(&str, u8, u8, u32, bool, bool); 5] = [
         ("AV1", 101, 102, 5000, false, false),
         ("H265", 105, 106, 4000, false, false),
-        ("H264", 103, 104, 3000, false, true),
+        ("H264", 103, 104, 3000, true, true),
         ("VP9", 109, 110, 2000, false, false),
         ("VP8", 107, 108, 1000, true, true),
     ];
@@ -108,6 +133,10 @@ mod tests {
         let decodable: Vec<_> =
             codecs.iter().filter(|c| c["type"] == "video" && c["decode"] == true).map(|c| &c["name"]).collect();
         assert_eq!(decodable, ["H264", "VP8"]);
+        assert!(decodes_h264(&v));
+        assert!(!decodes_h264(&json!({"op": 1, "d": {"codecs": [{"name": "VP8", "decode": true}]}})));
+        assert!(!decodes_h264(&json!({"op": 1, "d": {"codecs": [{"name": "H264", "decode": false}]}})));
+        assert!(decodes_h264(&json!({"op": 1, "d": {}})));
         let id = uuid_v4();
         assert_eq!(id.len(), 36);
         assert_eq!(&id[14..15], "4");

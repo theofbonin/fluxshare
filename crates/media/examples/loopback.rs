@@ -4,7 +4,7 @@
 //! checks frame size, colours and audio level.
 //!
 //!   cargo run -p media --example loopback -- [both|pub|sub] [--wrong-key] [--disable-e2ee] [--preview] [--secs N] [--url ws://..]
-//!       [--src WxH] [--out WxH] [--fps N]
+//!       [--src WxH] [--out WxH] [--fps N] [--encoder vp8|h264|nvenc]
 //!
 //! --preview: "pub" also runs the self-preview (15 fps, 320x180, converted to RGBA).
 //! --nv12: "pub" pushes the test pattern as NV12 instead of BGRx.
@@ -12,6 +12,7 @@
 //! and checks that nothing arrives while paused (after 0.5 s) and that frames resume.
 //! --src / --out / --fps: test-pattern size (default 1920x1080), published size (1280x720) and
 //! fps (30, also the push rate). Keep 16:9 so the subscriber's 960x540 check holds.
+//! --encoder: "pub" asks for that encoder and prints the one really used.
 //!
 //! Exit code 0 = expectations met. With --wrong-key nothing decodable may arrive, unless
 //! --disable-e2ee is also given (both sides then call `set_e2ee(false)` and send plaintext).
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use livekit_api::access_token::{AccessToken, VideoGrants};
-use media::{Call, CallEvent, PixelFormat, ShareOptions, VideoFrame};
+use media::{Call, CallEvent, Encoder, PixelFormat, ShareOptions, VideoFrame};
 
 const KEY: &str = "Zm9vYmFyYmF6cXV4LXRlc3Qta2V5LTQzLWNoYXJzLWxvbmc"; // 43-char base64url-like string
 const VIEW: (u32, u32) = (960, 540);
@@ -39,6 +40,7 @@ struct Args {
     src: (u32, u32),
     out: (u32, u32),
     fps: u32,
+    encoder: Encoder,
 }
 
 fn size(s: Option<String>) -> Option<(u32, u32)> {
@@ -48,7 +50,7 @@ fn size(s: Option<String>) -> Option<(u32, u32)> {
 }
 
 fn args() -> Args {
-    let mut a = Args { role: "both".into(), wrong_key: false, disable_e2ee: false, preview: false, pause: false, nv12: false, secs: 10, url: "ws://127.0.0.1:7880/".into(), src: (1920, 1080), out: (1280, 720), fps: 30 };
+    let mut a = Args { role: "both".into(), wrong_key: false, disable_e2ee: false, preview: false, pause: false, nv12: false, secs: 10, url: "ws://127.0.0.1:7880/".into(), src: (1920, 1080), out: (1280, 720), fps: 30, encoder: Encoder::Vp8 };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -62,6 +64,13 @@ fn args() -> Args {
             "--src" => a.src = size(it.next()).unwrap_or(a.src),
             "--out" => a.out = size(it.next()).unwrap_or(a.out),
             "--fps" => a.fps = it.next().and_then(|s| s.parse().ok()).unwrap_or(30),
+            "--encoder" => {
+                a.encoder = match it.next().as_deref() {
+                    Some("h264") => Encoder::H264,
+                    Some("nvenc") => Encoder::Nvenc,
+                    _ => Encoder::Vp8,
+                }
+            }
             role => a.role = role.to_owned(),
         }
     }
@@ -85,12 +94,12 @@ fn rss_kb() -> u64 {
 }
 
 async fn publisher(a: Args) -> Result<()> {
-    let Args { url, secs, disable_e2ee, preview, src, out, fps, nv12, .. } = a;
+    let Args { url, secs, disable_e2ee, preview, src, out, fps, nv12, encoder, .. } = a;
     let (call, _events) = Call::connect(&url, &token("pub"), Some(KEY.into())).await?;
     if disable_e2ee {
         call.set_e2ee(false).await;
     }
-    let share = call.start_share(ShareOptions { width: out.0, height: out.1, fps, with_audio: true, ..Default::default() }).await?;
+    let share = call.start_share(ShareOptions { width: out.0, height: out.1, fps, with_audio: true, encoder, ..Default::default() }).await?;
     let mut viewers = share.viewers();
     tokio::spawn(async move {
         while viewers.changed().await.is_ok() {
@@ -180,10 +189,13 @@ async fn publisher(a: Args) -> Result<()> {
     });
     let frames = tokio::task::spawn_blocking(move || vthread.join().unwrap()).await?;
     athread.join().unwrap();
-    println!("pub: pushed {frames} frames, peak VmRSS {} MB", rss.await? / 1024);
+    println!("pub: pushed {frames} frames, peak VmRSS {} MB, encoder {}", rss.await? / 1024, share.encoder().label());
     if let Some(p) = preview {
         p.abort();
     }
+    call.stop_share().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    println!("pub: VmRSS 3 s after stop_share {} MB", rss_kb() / 1024);
     call.leave().await;
     Ok(())
 }

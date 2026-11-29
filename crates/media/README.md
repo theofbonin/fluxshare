@@ -14,12 +14,18 @@ Spec: `docs/protocol-voice-screenshare.md`.
   Then build with `CXX=$PWD/tools/clang/bin/clang++` (absolute path; `cc` reruns the build
   script whenever `CXX` changes). Best set it once in `.cargo/config.toml`:
   `[env] CXX = { value = "tools/clang/bin/clang++", relative = true }`.
-- **No NVENC, on purpose.** NVENC builds fine (CUDA headers in `~/.local/cuda`, `CUDA_HOME`),
-  and H.264/NVENC publishing worked with E2EE in the loopback test. But with CUDA compiled in,
-  libwebrtc's NVDEC probe creates a CUDA context in every process: +150 MB RSS (sub 55 → 216 MB,
-  pub 92 → 273 MB), and an NVENC encode adds ~+90 MB more for ~5 points less CPU. So build
-  **without** `CUDA_HOME` and publish VP8 in software. (`LK_DISABLE_NVDEC=1` would avoid the
-  probe if NVENC is ever wanted.)
+- **NVENC (Linux): compiled in, but lazy.** `vendor/webrtc-sys` (`[patch.crates-io]`) is
+  webrtc-sys 0.3.55 with three changes, each marked `FluxShare`:
+  1. `build.rs` also finds `cuda.h` in `~/.local/cuda` (headers only; `CUDA_HOME` still wins).
+     Without `cuda.h` the build simply has no NVENC (`nvenc_available()` = false).
+  2. `video_encoder_factory.cpp`: the NVENC factory is a lazy proxy. Nothing touches CUDA
+     until a share asks for `Encoder::Nvenc` (`fluxshare_nvenc_probe/enable`, called from
+     `share.rs`); each NVENC encoder owns its own factory, so the CUDA context lives exactly
+     as long as the encoder. NVENC uses NVENC-chosen H.264 levels (SDP's 3.1 rejected 1080p60).
+  3. `video_decoder_factory.cpp`: NVDEC only with `LK_ENABLE_NVDEC` (it kept a CUDA context,
+     +150 MB, in every process).
+  Result: viewers/idle pay nothing; an NVENC share costs ~+170 MB RSS while it runs, and
+  ~+15-25 MB stays after it ends (CUDA driver state from `cuInit`, cannot be undone).
 
 ## PipeWire symbol clash (app must call `media::init_pipewire()`)
 
@@ -56,8 +62,11 @@ Same shape, with these refinements:
 - `WatchHandle::set_target_size(w, h)`: max size, aspect kept, never upscaled; 0x0 (the
   default) = source size. `set_volume(f32)`: 1.0 = unchanged. `audio_level()` added (peak of the
   last 10 ms, before volume; used by the test, handy for a "has audio" indicator).
-- `ShareOptions { width, height, fps, max_bitrate, with_audio }`: `Default` = 1280x720@30
-  (free tier). `max_bitrate: 0` = Fluxer's formula (720p30 3 Mbps, 1080p30 4.5 Mbps, cap 9 Mbps).
+- `ShareOptions { width, height, fps, max_bitrate, with_audio, encoder }`: `Default` = 1280x720@30
+  VP8 (free tier). `encoder: Encoder::{Vp8, H264, Nvenc}` (H264 = OpenH264 software; Nvenc =
+  Linux only, offer it only if `media::nvenc_available()`). Falls back to VP8 if NVENC fails to
+  probe, or if any participant advertised (codec negotiation) that it cannot decode H.264.
+  `ShareHandle::encoder()` = the encoder in use (from the encoder stats after ~2 s; show this). `max_bitrate: 0` = Fluxer's formula (720p30 3 Mbps, 1080p30 4.5 Mbps, cap 9 Mbps).
   Frames larger than width x height are scaled down (aspect kept). Frames arriving faster than
   `fps` are dropped before conversion.
 - `VideoFrame.format: PixelFormat::{Bgrx, Bgra, Nv12}`. `Nv12` = Y plane then interleaved UV,
@@ -82,8 +91,9 @@ Same shape, with these refinements:
   WASAPI shared-mode stream on the default device, reopened when it changes (checked every
   second) or disappears (Windows).
 - Codec negotiation (`fluxer.rtc.codec-negotiation.v1`): op 1 on connect, on participant
-  active and on reconnect, plus one reply per identity. Decode only VP8/H.264; encode only VP8.
-  Remote advertisements are otherwise ignored (we always publish VP8).
+  active and on reconnect, plus one reply per identity. Decode and encode VP8/H.264.
+  Remote advertisements only matter at share start (H.264 → VP8 if someone cannot decode
+  H.264); no mid-share codec migration.
 - Not implemented (per the spec, optional): publication migration, stream previews, op 14.
 
 ## Testing
@@ -97,6 +107,7 @@ cargo run -p media --example loopback -- pub --secs 16 &  cargo run -p media --e
 cargo run -p media --example loopback -- --pause    # set_video_paused: no frames while paused
 cargo run -p media --example loopback -- --nv12     # NV12 input
 cargo run -p media --example loopback -- --src 2560x1440 --out 1920x1080 --fps 60
+cargo run -p media --example loopback -- --encoder h264     # or nvenc; pub prints the encoder used
 ```
 Measured (debug build, 1920x1080 BGRx in, published at 720p30, watched at 960x540, E2EE on):
 about 30 fps received, every frame had the right size and colours, stereo audio arrived (L ≠ R),
@@ -115,3 +126,15 @@ of the whole source frame per frame):
 | 1080p60 pub / sub peak RSS | 145-163 / 48-57 MB | 146-163 / 44-51 MB |
 | No viewer, pub CPU 720p30 / 1080p60 | 12-17 % / 36-39 % | 7-8 % / 17 % (test pattern only) |
 | Hidden watch view, sub CPU 720p30 / 1080p60 | 12 % / 48 % (still decoding) | 4 % / 4 % (`set_video_paused`) |
+
+Encoders (2026-11-28, release, separate pub/sub processes, E2EE on, RTX 4070, busy machine
+load 6-7; CPU = % of one core over 10 s, includes the test pattern; pub RSS = peak / 3 s after
+`stop_share`):
+
+| | VP8 | H.264 OpenH264 | H.264 NVENC |
+|---|---|---|---|
+| 720p30 pub CPU / RSS | 31 % / 74 → 58 MB | 26 % / 62 → 46 MB | 17 % / 235 → 70 MB |
+| 1080p60 pub CPU / RSS | 201 % / 136 → 102 MB | 131 % / 112 → 72 MB | 67 % / 261 → 74 MB |
+| sub RSS 720p30 / 1080p60 | 37 / 46 MB | 33 / 38 MB | 37 / 47 MB |
+
+Wrong key with H.264 / NVENC: nothing decodable (E2EE applies).

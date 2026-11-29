@@ -16,7 +16,7 @@ use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::prelude::*;
 use tokio::sync::mpsc;
 
-pub use share::{PixelFormat, PreviewHandle, ShareHandle, ShareOptions, VideoFrame};
+pub use share::{Encoder, PixelFormat, PreviewHandle, ShareHandle, ShareOptions, VideoFrame, nvenc_available};
 pub use watch::{WatchFrame, WatchHandle};
 
 /// libwebrtc (linked statically by this crate) ships weak `pw_*` stubs that override
@@ -138,7 +138,8 @@ impl Call {
         if share.is_some() {
             bail!("already sharing");
         }
-        let (published, handle) = share::publish(&self.inner.room, opts).await?;
+        let h264_ok = self.inner.negotiation.everyone_decodes_h264();
+        let (published, handle) = share::publish(&self.inner.room, opts, h264_ok).await?;
         *share = Some(published);
         Ok(handle)
     }

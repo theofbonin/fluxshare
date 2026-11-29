@@ -21,3 +21,7 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# webrtc-sys with lazy NVENC / opt-in NVDEC (see crates/media/README.md, "NVENC").
+[patch.crates-io]
+webrtc-sys = { path = "vendor/webrtc-sys" }
