@@ -189,6 +189,15 @@ impl Backend for RealBackend {
     }
 }
 
+/// Lists to resend after a batch of gateway events.
+#[derive(Default)]
+struct Refresh {
+    guilds: bool,
+    channels: bool,
+    /// Our voice channel changed: re-check E2EE and the watched stream.
+    ours: bool,
+}
+
 impl State {
     fn next_epoch(&mut self) -> u64 {
         self.epoch += 1;
@@ -450,45 +459,66 @@ impl State {
 
     // ---- gateway ----
 
-    async fn on_gateway(&mut self, ev: GwEvent) {
-        match ev {
-            GwEvent::Ready | GwEvent::GuildsChanged => {
-                let snap = self.snapshot();
-                if !snap.guilds.iter().any(|g| g.id == self.selected) {
-                    self.selected = snap.guilds.first().map(|g| g.id.clone()).unwrap_or_default();
-                }
-                self.send_guilds(&snap);
-                self.send_channels(&snap);
+    /// Handles `first` and every gateway event already queued behind it; list updates are
+    /// merged and sent once (a passive voice state batch is many events at once).
+    async fn on_gateway(&mut self, first: GwEvent) {
+        let mut pending = Refresh::default();
+        let mut next = Some(first);
+        while let Some(ev) = next {
+            if !matches!(ev, GwEvent::Ready | GwEvent::GuildsChanged | GwEvent::VoiceStatesChanged { .. }) {
+                // Keep the order: lists first, then the event that may depend on them.
+                self.refresh(std::mem::take(&mut pending)).await;
             }
-            GwEvent::VoiceStatesChanged { guild_id, channel_id } => {
-                let snap = self.snapshot();
-                if guild_id == self.selected {
-                    self.send_channels(&snap);
+            match ev {
+                GwEvent::Ready | GwEvent::GuildsChanged => pending.guilds = true,
+                GwEvent::VoiceStatesChanged { guild_id, channel_id } => {
+                    pending.channels |= guild_id == self.selected;
+                    pending.ours |= self.voice.as_ref().is_some_and(|v| Some(&v.channel_id) == channel_id.as_ref());
                 }
-                let ours = self.voice.as_ref().is_some_and(|v| Some(&v.channel_id) == channel_id.as_ref());
-                if ours {
-                    self.sync_e2ee(&snap).await;
-                    self.check_watched_still_live(&snap);
+                GwEvent::VoiceServer(vs) => self.on_voice_server(vs).await,
+                GwEvent::VoiceError(msg) => {
+                    if self.voice.is_some() {
+                        self.leave_voice().await;
+                        self.ui.send(Ev::Left);
+                        self.ui.send(Ev::Error(msg));
+                    }
                 }
-            }
-            GwEvent::VoiceServer(vs) => self.on_voice_server(vs).await,
-            GwEvent::VoiceError(msg) => {
-                if self.voice.is_some() {
+                GwEvent::Disconnected(msg) => {
                     self.leave_voice().await;
-                    self.ui.send(Ev::Left);
-                    self.ui.send(Ev::Error(msg));
+                    self.gw = None;
+                    self.gw_rx = None;
+                    if msg.contains("Invalid or revoked token") {
+                        let _ = fluxer_api::clear_token();
+                    }
+                    self.ui.send(Ev::LoggedOut);
+                    self.ui.send(Ev::LoginError(format!("Disconnected: {msg}")));
                 }
             }
-            GwEvent::Disconnected(msg) => {
-                self.leave_voice().await;
-                self.gw = None;
-                self.gw_rx = None;
-                if msg.contains("Invalid or revoked token") {
-                    let _ = fluxer_api::clear_token();
+            next = self.gw_rx.as_mut().and_then(|rx| rx.try_recv().ok());
+        }
+        self.refresh(pending).await;
+    }
+
+    async fn refresh(&mut self, r: Refresh) {
+        let Some(gw) = self.gw.clone() else { return };
+        if r.guilds || r.channels {
+            gw.with_state(|snap| {
+                if r.guilds {
+                    if !snap.guilds.iter().any(|g| g.id == self.selected) {
+                        self.selected = snap.guilds.first().map(|g| g.id.clone()).unwrap_or_default();
+                    }
+                    self.send_guilds(snap);
                 }
-                self.ui.send(Ev::LoggedOut);
-                self.ui.send(Ev::LoginError(format!("Disconnected: {msg}")));
-            }
+                self.send_channels(snap);
+            });
+        }
+        if r.ours {
+            // Only our guild: all that sync_e2ee / check_watched_still_live look at.
+            let gid = self.voice.as_ref().map(|v| v.guild_id.as_str());
+            let guilds = gw.with_state(|s| s.guilds.iter().filter(|g| Some(g.id.as_str()) == gid).cloned().collect());
+            let snap = Snapshot { guilds, ..Default::default() };
+            self.sync_e2ee(&snap).await;
+            self.check_watched_still_live(&snap);
         }
     }
 

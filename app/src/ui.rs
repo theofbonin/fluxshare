@@ -173,8 +173,12 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             refresh_guild_name(&s);
         }
         BackendEvent::Channels { guild_id, channels } => {
-            s.set_selected_guild(guild_id.into());
-            s.set_channels(channel_model(channels));
+            // Unchanged lists are common (voice state refreshes): keep the rows instead of
+            // rebuilding and repainting the whole panel.
+            if s.get_selected_guild() != guild_id.as_str() || !same_channels(&s.get_channels(), &channels) {
+                s.set_selected_guild(guild_id.into());
+                s.set_channels(channel_model(channels));
+            }
             refresh_guild_name(&s);
         }
         BackendEvent::Joined { channel_id, channel_name } => {
@@ -253,6 +257,18 @@ fn end_watch(app: &AppWindow) {
 fn set_fullscreen(app: &AppWindow, on: bool) {
     app.global::<UiState>().set_fullscreen(on);
     app.window().set_fullscreen(on);
+}
+
+fn same_channels(old: &ModelRc<ChannelItem>, new: &[ChannelInfo]) -> bool {
+    old.row_count() == new.len()
+        && old.iter().zip(new).all(|(o, n)| {
+            o.id == n.id.as_str()
+                && o.name == n.name.as_str()
+                && o.members.row_count() == n.members.len()
+                && o.members.iter().zip(&n.members).all(|(a, b)| {
+                    a.id == b.id.as_str() && a.name == b.name.as_str() && a.live == b.live && a.me == b.me
+                })
+        })
 }
 
 fn channel_model(channels: Vec<ChannelInfo>) -> ModelRc<ChannelItem> {
