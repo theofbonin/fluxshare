@@ -45,6 +45,9 @@ use crate::AudioApp;
 
 const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
+/// Loopback buffer: 20 ms, as in Microsoft's ApplicationLoopback sample (0 lets some drivers pick
+/// a larger buffer = more latency).
+const BUFFER_HNS: i64 = 200_000;
 
 /// A running loopback capture. Dropping it stops the capture thread.
 pub struct AudioCapture {
@@ -235,7 +238,7 @@ fn init_client(client: &IAudioClient) -> Result<bool> {
         dwChannelMask: 0x3,
         SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
     };
-    let float_err = match unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &float.Format, None) } {
+    let float_err = match unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, &float.Format, None) } {
         Ok(()) => return Ok(true),
         Err(e) => e,
     };
@@ -248,7 +251,7 @@ fn init_client(client: &IAudioClient) -> Result<bool> {
         wBitsPerSample: 16,
         cbSize: 0,
     };
-    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &pcm, None) }
+    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, &pcm, None) }
         .map_err(|e| anyhow!("IAudioClient::Initialize failed (float: {float_err}, s16: {e})"))?;
     Ok(false)
 }

@@ -113,11 +113,17 @@ fn elevate() -> Saved {
 
 fn restore(saved: Saved) {
     let me = unsafe { GetCurrentProcess() };
-    if let Some(class) = saved.process_class {
+    // Only undo what is still ours: keep a priority the user changed during the share.
+    if let Some(class) = saved.process_class
+        && unsafe { GetPriorityClass(me) } == ABOVE_NORMAL_PRIORITY_CLASS.0
+    {
         let _ = unsafe { SetPriorityClass(me, PROCESS_CREATION_FLAGS(class)) };
     }
-    if let (Some(class), Some((set, _))) = (saved.gpu_class, gpu_fns()) {
-        unsafe { set(me, class) };
+    if let (Some(class), Some((set, get))) = (saved.gpu_class, gpu_fns()) {
+        let mut current = 0;
+        if unsafe { get(me, &mut current) } != 0 || current == D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH {
+            unsafe { set(me, class) };
+        }
     }
     if let Some(h) = saved.power {
         let _ = unsafe { PowerClearRequest(h.0, PowerRequestDisplayRequired) };
