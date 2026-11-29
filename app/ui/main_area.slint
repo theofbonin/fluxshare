@@ -103,7 +103,44 @@ component SourcePicker inherits Card {
     }
 }
 
+// One choice of a radio-style list, with a short explanation under it (no tooltips).
+component ChoiceRow inherits Rectangle {
+    in property <string> title;
+    in property <string> note;
+    in property <bool> selected;
+    callback clicked();
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: selected ? Theme.highlight : Theme.border;
+    background: selected ? Theme.selected : ta.has-hover ? Theme.hover : Theme.surface;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 10px;
+        spacing: 2px;
+        Text {
+            text: (root.selected ? "● " : "○ ") + root.title;
+            color: Theme.text;
+            font-size: 13px;
+        }
+        Text {
+            text: root.note;
+            color: Theme.muted;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component SettingsView inherits Card {
+    card-width: 360px;
     VerticalLayout {
         padding: 16px;
         spacing: 10px;
@@ -127,6 +164,38 @@ component SettingsView inherits Card {
                     UiState.quality = i;
                     UiState.set-quality(i);
                 }
+            }
+        }
+        Text {
+            text: "Encoder";
+            color: Theme.muted;
+            font-size: 12px;
+        }
+        ChoiceRow {
+            title: "VP8";
+            note: "Works with every viewer. Uses the most CPU and memory.";
+            selected: UiState.encoder == 0;
+            clicked => {
+                UiState.encoder = 0;
+                UiState.set-encoder(0);
+            }
+        }
+        ChoiceRow {
+            title: "H.264";
+            note: "About a third less CPU and memory than VP8. Falls back to VP8 if a viewer can’t play it.";
+            selected: UiState.encoder == 1;
+            clicked => {
+                UiState.encoder = 1;
+                UiState.set-encoder(1);
+            }
+        }
+        if UiState.nvenc-available: ChoiceRow {
+            title: "H.264 on the NVIDIA GPU";
+            note: "Lowest CPU use. Takes about 170 MB more memory while sharing.";
+            selected: UiState.encoder == 2;
+            clicked => {
+                UiState.encoder = 2;
+                UiState.set-encoder(2);
             }
         }
         CheckBox {

@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fluxer_api::{BrowserLogin, Event as GwEvent, GatewayHandle, Instance, LoginOutcome, Snapshot};
-use media::{Call, CallEvent, PixelFormat, ShareHandle, ShareOptions, VideoFrame};
+use media::{Call, CallEvent, Encoder, PixelFormat, ShareHandle, ShareOptions, VideoFrame};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::backend::{AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
+use crate::backend::{encoder_name, AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
 
 const INSTANCE: &str = "https://fluxer.com";
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -74,6 +74,8 @@ struct Share {
     _stop: oneshot::Sender<()>,
     handle: ShareHandle,
     preview: Option<Preview>,
+    /// Self-preview on: capture must not idle even without viewers.
+    preview_on: watch::Sender<bool>,
 }
 
 /// Self-preview of our share; dropping it stops the preview (no work left in media).
@@ -94,6 +96,8 @@ struct Watching {
     identity: String,
     size: watch::Sender<(u32, u32)>,
     volume: watch::Sender<f32>,
+    /// false = the view is hidden: pause the video (audio keeps playing).
+    visible: watch::Sender<bool>,
 }
 
 struct State {
@@ -110,6 +114,7 @@ struct State {
     browser_login: Option<BrowserLogin>,
     mfa_ticket: Option<String>,
     quality: Quality,
+    encoder: Encoder,
     /// Picking a source in the portal (generation of the pick).
     picking: Option<u64>,
     /// Window picked, waiting for the audio-app answer.
@@ -152,6 +157,7 @@ impl Backend for RealBackend {
             browser_login: None,
             mfa_ticket: None,
             quality: Quality::P1080_30,
+            encoder: encoder_setting(),
             picking: None,
             pending_window: None,
             audio_apps: Vec::new(),
@@ -319,9 +325,21 @@ impl State {
                 }
             }
             UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::SetEncoder(e) => {
+                self.encoder = e;
+                save_setting_value(ENCODER, encoder_key(e));
+            }
+            UiCommand::SetWatchVisible(on) => {
+                if let Some(w) = &self.watching {
+                    w.visible.send_replace(on);
+                }
+            }
             UiCommand::SetPreview(on) => {
                 self.preview = on;
                 save_setting(PREVIEW, on);
+                if let Some(share) = &self.share {
+                    share.preview_on.send_replace(on);
+                }
                 let preview = match &self.share {
                     Some(share) if on => Some(self.start_preview(&share.handle)),
                     _ => None,
@@ -890,7 +908,8 @@ impl State {
             Quality::P1080_30 => 4_500_000,
             Quality::P1080_60 => 6_000_000,
         };
-        let opts = ShareOptions { width, height, fps, max_bitrate, with_audio: !matches!(audio_src, AudioSrc::None), ..Default::default() };
+        let with_audio = !matches!(audio_src, AudioSrc::None);
+        let opts = ShareOptions { width, height, fps, max_bitrate, with_audio, encoder: self.encoder };
         let handle = match call.start_share(opts).await {
             Ok(h) => h,
             Err(e) => return self.ui.send(Ev::Error(format!("Could not publish the stream: {e:#}"))),
@@ -924,13 +943,47 @@ impl State {
             gw.set_streaming(true);
         }
 
+        let mut status = format!("{width}×{height} · {fps} fps");
+        match (has_audio, &audio_src) {
+            (true, AudioSrc::App { name, .. }) => status += &format!(" · Audio: {name}"),
+            (true, _) => status += " · Audio: all apps",
+            (false, _) => {}
+        }
+        let status_line = move |e: Encoder| format!("{status} · {}", encoder_name(e));
+
         let epoch = self.next_epoch();
-        let (stop, stop_rx) = oneshot::channel::<()>();
+        let (stop, mut stop_rx) = oneshot::channel::<()>();
         let tx = self.tx.clone();
+        let (preview_on, mut preview_rx) = watch::channel(self.preview);
+        let mut viewers = handle.viewers();
+        let share = handle.clone();
+        let ui = self.ui.clone();
+        let mut shown = handle.encoder();
+        self.ui.send(Ev::ShareStarted { status: status_line(shown) });
         tokio::spawn(async move {
-            tokio::select! {
-                () = cap.ended() => { let _ = tx.send(Internal::CaptureEnded(epoch)); }
-                _ = stop_rx => {}
+            // The encoder in use is only known from libwebrtc's stats a moment after start.
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    () = cap.ended() => {
+                        let _ = tx.send(Internal::CaptureEnded(epoch));
+                        break;
+                    }
+                    _ = &mut stop_rx => break,
+                    Ok(()) = viewers.changed() => {}
+                    Ok(()) = preview_rx.changed() => {}
+                    _ = tick.tick() => {
+                        let e = share.encoder();
+                        if e != shown {
+                            shown = e;
+                            ui.send(Ev::ShareStatus(status_line(e)));
+                        }
+                        continue;
+                    }
+                }
+                // Nobody watching and no self-preview: capture only ~1 frame/s (media sends
+                // that as keep-alive), full rate again as soon as a viewer subscribes.
+                cap.set_idle(!*viewers.borrow_and_update() && !*preview_rx.borrow_and_update());
             }
             // Stopping joins the capture threads: keep it off the async runtime.
             tokio::task::spawn_blocking(move || {
@@ -939,15 +992,7 @@ impl State {
             });
         });
         let preview = self.preview.then(|| self.start_preview(&handle));
-        self.share = Some(Share { epoch, _stop: stop, handle, preview });
-
-        let mut status = format!("{width}×{height} · {fps} fps");
-        match (has_audio, &audio_src) {
-            (true, AudioSrc::App { name, .. }) => status += &format!(" · Audio: {name}"),
-            (true, _) => status += " · Audio: all apps",
-            (false, _) => {}
-        }
-        self.ui.send(Ev::ShareStarted { status });
+        self.share = Some(Share { epoch, _stop: stop, handle, preview, preview_on });
     }
 
     /// Shows a reduced-rate copy of the published frames (no SFU round trip).
@@ -1014,6 +1059,7 @@ impl State {
         handle.set_volume(self.volume);
         let (size, mut size_rx) = watch::channel(self.view_size);
         let (volume, mut vol_rx) = watch::channel(self.volume);
+        let (visible, mut vis_rx) = watch::channel(true);
         let epoch = self.next_epoch();
         let tx = self.tx.clone();
         let mut sink = self.ui.frame_sink();
@@ -1032,11 +1078,12 @@ impl State {
                         handle.set_target_size(w, h);
                     }
                     Ok(()) = vol_rx.changed() => handle.set_volume(*vol_rx.borrow_and_update()),
+                    Ok(()) = vis_rx.changed() => handle.set_video_paused(!*vis_rx.borrow_and_update()),
                 }
             }
             let _ = tx.send(Internal::WatchEnded(epoch));
         });
-        self.watching = Some(Watching { epoch, task, identity: identity.clone(), size, volume });
+        self.watching = Some(Watching { epoch, task, identity: identity.clone(), size, volume, visible });
         self.ui.send(Ev::WatchStarted { user_id: identity, name });
     }
 
@@ -1186,6 +1233,24 @@ fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
 
 const MANUAL_WINDOW_AUDIO: &str = "manual_window_audio";
 const PREVIEW: &str = "preview";
+const ENCODER: &str = "encoder";
+
+fn encoder_key(e: Encoder) -> &'static str {
+    match e {
+        Encoder::Vp8 => "vp8",
+        Encoder::H264 => "h264",
+        Encoder::Nvenc => "nvenc",
+    }
+}
+
+/// Video encoder setting (default VP8; NVIDIA only where available).
+pub fn encoder_setting() -> Encoder {
+    match setting_value(ENCODER).as_deref() {
+        Some("h264") => Encoder::H264,
+        Some("nvenc") if media::nvenc_available() => Encoder::Nvenc,
+        _ => Encoder::Vp8,
+    }
+}
 
 /// "Choose window audio manually" setting (default: off, audio is picked automatically).
 pub fn manual_window_audio() -> bool {
@@ -1203,12 +1268,24 @@ pub fn preview_enabled() -> bool {
 
 /// `key=true` lines of the settings file; anything else (or no file) is false.
 fn setting(key: &str) -> bool {
-    let Some(path) = config_dir().map(|d| d.join("settings")) else { return false };
-    std::fs::read_to_string(path).is_ok_and(|s| s.lines().any(|l| l.trim() == format!("{key}=true")))
+    setting_value(key).as_deref() == Some("true")
+}
+
+/// Value of the `key=value` line of the settings file.
+fn setting_value(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_dir()?.join("settings")).ok()?;
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().to_owned())
+    })
+}
+
+fn save_setting(key: &str, on: bool) {
+    save_setting_value(key, if on { "true" } else { "false" });
 }
 
 /// Rewrites `key=…` in the settings file, keeping the other lines.
-fn save_setting(key: &str, on: bool) {
+fn save_setting_value(key: &str, value: &str) {
     let Some(dir) = config_dir() else { return };
     let path = dir.join("settings");
     let old = std::fs::read_to_string(&path).unwrap_or_default();
@@ -1217,7 +1294,7 @@ fn save_setting(key: &str, on: bool) {
         .filter(|l| l.split('=').next().map(str::trim) != Some(key))
         .flat_map(|l| [l, "\n"])
         .collect();
-    text += &format!("{key}={on}\n");
+    text += &format!("{key}={value}\n");
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
         tracing::warn!("saving settings: {e}");
     }

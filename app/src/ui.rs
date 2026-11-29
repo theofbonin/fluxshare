@@ -1,12 +1,13 @@
 //! Binds the slint UI to the backend: callbacks -> [`UiCommand`], [`BackendEvent`] -> properties.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
-use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::backend::{AudioChoice, BackendEvent, ChannelInfo, Quality, UiCommand};
+use crate::backend::{AudioChoice, BackendEvent, ChannelInfo, Quality, UiCommand, encoder_from_index};
 
 slint::include_modules!();
 
@@ -97,6 +98,8 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     });
     on!(on_set_quality, (i), |app, s| Some(UiCommand::SetQuality(Quality::from_index(i))));
     on!(on_set_manual_window_audio, (on), |app, s| Some(UiCommand::SetManualWindowAudio(on)));
+    on!(on_set_encoder, (i), |app, s| Some(UiCommand::SetEncoder(encoder_from_index(i))));
+    on!(on_watch_visibility, (v), |app, s| Some(UiCommand::SetWatchVisible(v)));
     on!(on_set_preview, (on), |app, s| {
         if !on {
             s.set_preview_frame(Image::default());
@@ -213,6 +216,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_share_status(status.into());
             s.set_sharing(true);
         }
+        BackendEvent::ShareStatus(status) => s.set_share_status(status.into()),
         BackendEvent::ShareStopped => {
             s.set_sharing(false);
             s.set_preview_frame(Image::default());
@@ -222,6 +226,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_watching_name(name.into());
             s.set_watching(user_id.into());
             s.set_settings_open(false);
+            start_visibility_timer(app);
         }
         BackendEvent::WatchEnded => end_watch(app),
         BackendEvent::Error(e) => {
@@ -247,7 +252,32 @@ pub fn show_preview(app: &AppWindow, buf: SharedPixelBuffer<Rgba8Pixel>) {
     }
 }
 
+thread_local! {
+    /// Runs while watching: reports whether the video view can be seen.
+    static VISIBILITY_TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
+}
+
+/// Polls (2 Hz, only while watching) whether the watch view is covered by settings or a
+/// picker, or the window is minimized (where the platform reports it), and tells the backend
+/// on changes so it can pause the video.
+fn start_visibility_timer(app: &AppWindow) {
+    let weak = app.as_weak();
+    let last = Cell::new(true);
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
+        let Some(app) = weak.upgrade() else { return };
+        let s = app.global::<UiState>();
+        let covered = s.get_settings_open() || s.get_picking_audio() || s.get_picking_source();
+        let visible = !covered && !app.window().is_minimized();
+        if last.replace(visible) != visible {
+            s.invoke_watch_visibility(visible);
+        }
+    });
+    VISIBILITY_TIMER.with(|t| *t.borrow_mut() = Some(timer));
+}
+
 fn end_watch(app: &AppWindow) {
+    VISIBILITY_TIMER.with(|t| t.borrow_mut().take());
     let s = app.global::<UiState>();
     s.set_watching(SharedString::new());
     s.set_frame(Image::default());

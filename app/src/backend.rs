@@ -36,6 +36,32 @@ impl Quality {
     }
 }
 
+/// Settings order of the encoder choices (index in the UI).
+pub fn encoder_from_index(i: i32) -> media::Encoder {
+    match i {
+        1 => media::Encoder::H264,
+        2 => media::Encoder::Nvenc,
+        _ => media::Encoder::Vp8,
+    }
+}
+
+pub fn encoder_index(e: media::Encoder) -> i32 {
+    match e {
+        media::Encoder::Vp8 => 0,
+        media::Encoder::H264 => 1,
+        media::Encoder::Nvenc => 2,
+    }
+}
+
+/// Short encoder name for the status line.
+pub fn encoder_name(e: media::Encoder) -> &'static str {
+    match e {
+        media::Encoder::Vp8 => "VP8",
+        media::Encoder::H264 => "H.264",
+        media::Encoder::Nvenc => "NVIDIA H.264",
+    }
+}
+
 #[derive(Debug)]
 pub enum UiCommand {
     BrowserLogin,
@@ -67,6 +93,10 @@ pub enum UiCommand {
     /// Physical pixel size of the video view; scale decoded frames to fit inside it.
     ViewSize { width: u32, height: u32 },
     SetQuality(Quality),
+    /// Video encoder for the next share (saved in settings).
+    SetEncoder(media::Encoder),
+    /// The watch view is visible (false: covered by settings/a picker, or window minimized).
+    SetWatchVisible(bool),
     /// Self-preview of our own share on/off (saved in settings).
     SetPreview(bool),
     /// Physical pixel size of the self-preview view.
@@ -140,6 +170,8 @@ pub enum BackendEvent {
     #[cfg(windows)]
     Sources { title: String, sources: Vec<SourceInfo> },
     ShareStarted { status: String },
+    /// New status line for the running share (e.g. the encoder changed).
+    ShareStatus(String),
     ShareStopped,
     WatchStarted { user_id: String, name: String },
     WatchEnded,

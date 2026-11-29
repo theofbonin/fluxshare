@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -51,6 +51,7 @@ pub struct Capture {
     /// The cursor comes as metadata (else it is embedded in the frames).
     cursor_meta: bool,
     max_size: Mutex<(u32, u32)>,
+    idle: Arc<AtomicBool>,
 }
 
 struct Worker {
@@ -113,6 +114,7 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
         cursor_only: Arc::default(),
         cursor_meta: cursor_mode == CursorMode::METADATA,
         max_size: Mutex::new((0, 0)),
+        idle: Arc::default(),
     })
 }
 
@@ -133,6 +135,7 @@ impl Capture {
             cursor_only: Arc::default(),
             cursor_meta: true,
             max_size: Mutex::new((0, 0)),
+            idle: Arc::default(),
         }
     }
 
@@ -158,6 +161,13 @@ impl Capture {
         *self.max_size.lock().unwrap() = (width, height);
     }
 
+    /// While idle (e.g. nobody watches), at most one frame per [`crate::IDLE_INTERVAL`] is
+    /// processed; the others are given back before any import, readback or copy. Takes effect
+    /// with the next frame. Can be called any time, also before [`Capture::start`].
+    pub fn set_idle(&self, idle: bool) {
+        self.idle.store(idle, Ordering::Relaxed);
+    }
+
     /// Start the PipeWire stream. `on_frame` runs on the capture thread for every new frame.
     /// Can only be called once per `Capture`.
     /// `max_fps` caps how often the compositor copies a frame for us (it does that work on its own
@@ -178,6 +188,7 @@ impl Capture {
         let buffer_type = self.buffer_type.clone();
         let cursor_meta = self.cursor_meta;
         let max_size = *self.max_size.lock().unwrap();
+        let idle = self.idle.clone();
         let on_frame: Box<dyn FnMut(&Frame) + Send> = Box::new(on_frame);
         let thread = std::thread::Builder::new()
             .name("pw-video".into())
@@ -186,6 +197,7 @@ impl Capture {
                 state.buffer_type = buffer_type;
                 state.cursor_meta = cursor_meta;
                 state.max_size = max_size;
+                state.idle = idle;
                 state.init_dmabuf();
                 if let Err(e) = run(fd, node_id, state, quit_rx, &ready_tx) {
                     let _ = ready_tx.send(Err(e));
@@ -317,6 +329,10 @@ struct State {
     readback: Vec<u8>,
     /// Explicit sync (`SPA_META_SyncTimeline`) for DMA-BUF; `None` = not offered.
     sync: Option<SyncObj>,
+    /// See [`Capture::set_idle`].
+    idle: Arc<AtomicBool>,
+    /// Last frame with new video that was processed.
+    last_video: Option<Instant>,
     /// Last release point signaled per syncobj fd (cursor-only buffers repeat the old one).
     released: Vec<(i32, u64)>,
 }
@@ -354,6 +370,8 @@ impl State {
             modifier: None,
             readback: Vec::new(),
             sync: None,
+            idle: Arc::default(),
+            last_video: None,
             released: Vec::new(),
         }
     }
@@ -927,6 +945,15 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
             });
         }
     }
+    // Idle: drop video frames (before any GPU or copy work) except one per IDLE_INTERVAL.
+    let idle = st.idle.load(Ordering::Relaxed);
+    if video.is_some() {
+        if idle && st.last_video.is_some_and(|t| t.elapsed() < crate::IDLE_INTERVAL) {
+            video = None;
+        } else {
+            st.last_video = Some(Instant::now());
+        }
+    }
     let s = st.info.size();
     let bgra = st.info.format() == VideoFormat::BGRA;
     // DMA-BUF: read back into our own memory, then treat it like a mapped SHM buffer.
@@ -1000,7 +1027,7 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
             }
         }
         _ => {
-            if has_meta && cursor_changed && st.last_dims.is_some() {
+            if has_meta && cursor_changed && st.last_dims.is_some() && !idle {
                 if st.due() {
                     st.emit(true);
                 } else {

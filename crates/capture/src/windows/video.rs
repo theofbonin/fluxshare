@@ -10,7 +10,7 @@
 //! output size → copy into one of two staging textures → fence wait → map → `on_frame`.
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -193,6 +193,7 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
         ended_tx,
         ended_rx,
         running: Mutex::new(None),
+        idle: Arc::default(),
     })
 }
 
@@ -211,6 +212,7 @@ pub struct Capture {
     ended_tx: Arc<watch::Sender<bool>>,
     ended_rx: watch::Receiver<bool>,
     running: Mutex<Option<Running>>,
+    idle: Arc<AtomicBool>,
 }
 
 impl Capture {
@@ -231,6 +233,16 @@ impl Capture {
         *self.max_size.lock().unwrap() = (width, height);
     }
 
+    /// While idle (e.g. nobody watches), at most one frame per [`crate::IDLE_INTERVAL`] is
+    /// copied and delivered; the newest one waits (no GPU work) and goes out at once when idle
+    /// ends. Can be called any time, also before [`Capture::start`].
+    pub fn set_idle(&self, idle: bool) {
+        self.idle.store(idle, Ordering::Relaxed);
+        if let Some(r) = &*self.running.lock().unwrap() {
+            r.shared.cv.notify_all();
+        }
+    }
+
     /// Starts capturing; `on_frame` runs on a dedicated thread with BGRA frames, at most
     /// `max_fps` per second, only when the content changed. Can be called once.
     pub fn start(&self, max_fps: u32, on_frame: impl FnMut(&Frame) + Send + 'static) -> Result<()> {
@@ -239,7 +251,7 @@ impl Capture {
             bail!("capture already started");
         }
         let max = *self.max_size.lock().unwrap();
-        *running = Some(Running::start(&self.item, max_fps.max(1), max, self.size.clone(), Box::new(on_frame))?);
+        *running = Some(Running::start(&self.item, max_fps.max(1), max, self.size.clone(), self.idle.clone(), Box::new(on_frame))?);
         Ok(())
     }
 
@@ -327,6 +339,7 @@ impl Running {
         fps: u32,
         max: (u32, u32),
         size: Arc<AtomicU64>,
+        idle: Arc<AtomicBool>,
         on_frame: OnFrame,
     ) -> Result<Self> {
         let (device, ctx) = create_device()?;
@@ -388,7 +401,7 @@ impl Running {
         let interval = Duration::from_secs(1) / fps;
         let thread = std::thread::Builder::new()
             .name("fluxshare-capture".into())
-            .spawn(move || deliver(&sh, gpu, interval, on_frame))?;
+            .spawn(move || deliver(&sh, gpu, interval, &idle, on_frame))?;
         session.StartCapture()?;
         Ok(Self { session, pool, frame_token, shared, thread: Some(thread) })
     }
@@ -400,7 +413,8 @@ impl Running {
 /// can oversleep a whole timer tick), the next slot is never closer than `3/4 × interval`, and
 /// `on_frame` calls are never closer than `0.97 × interval` (precise `thread::sleep`), so a
 /// consumer that drops frames arriving faster than `0.95 × interval` never drops ours.
-fn deliver(sh: &Shared, mut gpu: Gpu, interval: Duration, mut on_frame: OnFrame) {
+/// While `idle`, frames also wait until `IDLE_INTERVAL` after the last delivery.
+fn deliver(sh: &Shared, mut gpu: Gpu, interval: Duration, idle: &AtomicBool, mut on_frame: OnFrame) {
     let slack = interval / 4;
     let min_gap = interval.mul_f64(0.97);
     let mut next = Instant::now();
@@ -417,6 +431,11 @@ fn deliver(sh: &Shared, mut gpu: Gpu, interval: Duration, mut on_frame: OnFrame)
                     st = sh.cv.wait(st).unwrap();
                 } else if now + slack < next {
                     st = sh.cv.wait_timeout(st, next - slack - now).unwrap().0;
+                } else if let Some(wait) = last
+                    .map(|t| (t + crate::IDLE_INTERVAL).saturating_duration_since(now))
+                    .filter(|w| !w.is_zero() && idle.load(Ordering::Relaxed))
+                {
+                    st = sh.cv.wait_timeout(st, wait).unwrap().0;
                 } else {
                     break;
                 }

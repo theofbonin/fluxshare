@@ -24,6 +24,8 @@ fn main() -> anyhow::Result<()> {
     ui::install(&app, tx.clone());
     app.global::<ui::UiState>().set_manual_window_audio(real::manual_window_audio());
     app.global::<ui::UiState>().set_preview(real::preview_enabled());
+    app.global::<ui::UiState>().set_nvenc_available(media::nvenc_available());
+    app.global::<ui::UiState>().set_encoder(backend::encoder_index(real::encoder_setting()));
     let sink = backend::UiSink::new(app.as_weak());
 
     let done = if has("--mock") || demo {

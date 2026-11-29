@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::backend::{AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
+use crate::backend::{encoder_name, AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
 
 const ME: &str = "me";
 
@@ -66,10 +66,13 @@ struct State {
     selected: String,
     joined: Option<String>,
     quality: Quality,
+    encoder: media::Encoder,
     manual_window_audio: bool,
     login_task: Option<JoinHandle<()>>,
     watch_task: Option<JoinHandle<()>>,
     view_size: watch::Sender<(u32, u32)>,
+    /// Watch view visible (hidden: the fake stream pauses like the real one).
+    watch_visible: watch::Sender<bool>,
     sharing: bool,
     preview: bool,
     preview_task: Option<JoinHandle<()>>,
@@ -85,10 +88,12 @@ impl Backend for MockBackend {
             selected: String::new(),
             joined: None,
             quality: Quality::P1080_30,
+            encoder: crate::real::encoder_setting(),
             manual_window_audio: crate::real::manual_window_audio(),
             login_task: None,
             watch_task: None,
             view_size: watch::channel((1280, 720)).0,
+            watch_visible: watch::channel(true).0,
             sharing: false,
             preview: crate::real::preview_enabled(),
             preview_task: None,
@@ -219,12 +224,17 @@ impl State {
                 self.ui.send(Ev::WatchStarted { user_id, name });
                 let mut sink = self.ui.frame_sink();
                 let mut size = self.view_size.subscribe();
+                self.watch_visible.send_replace(true);
+                let mut visible = self.watch_visible.subscribe();
                 self.watch_task = Some(tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(33));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     let mut t = 0u32;
                     loop {
                         tick.tick().await;
+                        if !*visible.borrow() {
+                            let _ = visible.wait_for(|v| *v).await;
+                        }
                         let (w, h) = fit_16_9(*size.borrow_and_update());
                         sink.push(w, h, |px| test_pattern(px, w, h, t));
                         t = t.wrapping_add(1);
@@ -237,6 +247,11 @@ impl State {
                 self.view_size.send_replace((width, height));
             }
             UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::SetEncoder(e) => self.encoder = e,
+            UiCommand::SetWatchVisible(v) => {
+                tracing::debug!("mock: watch view visible: {v}");
+                self.watch_visible.send_replace(v);
+            }
             UiCommand::SetPreview(on) => {
                 self.preview = on;
                 self.update_preview();
@@ -270,6 +285,7 @@ impl State {
         if let Some(a) = audio {
             status += &format!(" · Audio: {a}");
         }
+        status += &format!(" · {}", encoder_name(self.encoder));
         self.set_me_live(true);
         self.ui.send(Ev::ShareStarted { status });
         self.sharing = true;

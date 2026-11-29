@@ -18,6 +18,10 @@ pub use windows::{
     list_sources, pick, playing_audio_apps, set_streaming_priority,
 };
 
+/// While a capture is idle (`Capture::set_idle`), at most one frame per this interval is
+/// processed and delivered.
+pub const IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What the portal picker offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
