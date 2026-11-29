@@ -101,16 +101,23 @@ pub enum UiCommand {
     #[cfg(windows)]
     CancelSourcePick,
     StopShare,
+    /// Adds a stream to the ones watched (no-op if already watched).
     Watch(String),
+    /// Stops watching every stream.
     StopWatch,
-    /// 0.0 ..= 1.0
+    /// Stops watching one stream.
+    Unwatch(String),
+    /// Master volume of all streams, 0.0 ..= 1.0.
     SetVolume(f32),
-    /// Physical pixel size of the video view; scale decoded frames to fit inside it.
-    ViewSize { width: u32, height: u32 },
+    /// Volume of one stream (multiplied by the master volume), 0.0 ..= 1.0; remembered per user.
+    SetStreamVolume { id: String, volume: f32 },
+    /// Physical pixel size of a stream's tile; scale its decoded frames to fit inside it.
+    TileSize { id: String, width: u32, height: u32 },
     SetQuality(Quality),
     /// Video encoder for the next share (saved in settings).
     SetEncoder(media::Encoder),
     /// The watch view is visible (false: covered by settings/a picker, or window minimized).
+    /// Applies to every watched stream.
     SetWatchVisible(bool),
     /// Self-preview of our own share on/off (saved in settings).
     SetPreview(bool),
@@ -188,8 +195,11 @@ pub enum BackendEvent {
     /// New status line for the running share (e.g. the encoder changed).
     ShareStatus(String),
     ShareStopped,
-    WatchStarted { user_id: String, name: String },
-    WatchEnded,
+    /// A stream was added; `volume` = its remembered volume (0.0 ..= 1.0).
+    WatchStarted { user_id: String, name: String, volume: f32 },
+    WatchEnded { user_id: String },
+    /// Source size and frame rate of a watched stream (about once a second, when changed).
+    WatchStats { user_id: String, width: u32, height: u32, fps: u32 },
     Error(String),
 }
 
@@ -267,28 +277,29 @@ impl UiSink {
         let _ = self.app.upgrade_in_event_loop(move |app| ui::apply(&app, ev));
     }
 
-    /// One sink per watched stream.
-    pub fn frame_sink(&self) -> FrameSink {
-        self.sink(ui::show_frame)
+    /// One sink per watched stream (`id` = the streamer's user id).
+    pub fn frame_sink(&self, id: String) -> FrameSink {
+        self.sink(Arc::new(move |app: &AppWindow, buf| ui::show_frame(app, &id, buf)))
     }
 
     /// Sink for the self-preview of our own share.
     pub fn preview_sink(&self) -> FrameSink {
-        self.sink(ui::show_preview)
+        self.sink(Arc::new(ui::show_preview))
     }
 
-    fn sink(&self, show: fn(&AppWindow, Frame)) -> FrameSink {
+    fn sink(&self, show: ShowFn) -> FrameSink {
         FrameSink { app: self.app.clone(), show, slot: Arc::default(), bufs: [None, None], next: 0 }
     }
 }
 
 type Frame = SharedPixelBuffer<Rgba8Pixel>;
+type ShowFn = Arc<dyn Fn(&AppWindow, Frame) + Send + Sync>;
 
 /// Pushes RGBA frames to the video view. Latest frame wins (queue depth 1); two buffers are
 /// reused so steady-state playback neither allocates nor copies beyond the caller's own write.
 pub struct FrameSink {
     app: slint::Weak<AppWindow>,
-    show: fn(&AppWindow, Frame),
+    show: ShowFn,
     slot: Arc<Mutex<Option<Frame>>>,
     bufs: [Option<Frame>; 2],
     next: usize,
@@ -308,7 +319,7 @@ impl FrameSink {
 
         let was_empty = self.slot.lock().unwrap().replace(buf).is_none();
         if was_empty {
-            let (slot, show) = (self.slot.clone(), self.show);
+            let (slot, show) = (self.slot.clone(), self.show.clone());
             let _ = self.app.upgrade_in_event_loop(move |app| {
                 if let Some(buf) = slot.lock().unwrap().take() {
                     show(&app, buf);

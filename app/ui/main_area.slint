@@ -1,6 +1,6 @@
 import { Button, CheckBox, ScrollView, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { UiState, ConfirmationAction } from "state.slint";
+import { UiState, ConfirmationAction, StreamItem } from "state.slint";
 import { SelfPreview } from "preview.slint";
 
 component Card inherits Rectangle {
@@ -296,18 +296,182 @@ component SettingsView inherits Card {
     }
 }
 
+// Small round button drawn over the video.
+component OverlayButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label;                    // accessible name
+    callback clicked();
+    height: 26px;
+    width: max(26px, txt.preferred-width + 16px);
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: #ffffff40;
+    background: tb.has-hover ? #ffffff40 : #000000a0;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    txt := Text {
+        text: root.text;
+        color: white;
+        font-size: 12px;
+    }
+    tb := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// One watched stream. Hovering shows who it is, the source size/rate, its volume and a stop
+// button; they hide again after ~2 s without mouse movement.
+component StreamTile inherits Rectangle {
+    in property <StreamItem> stream;
+    in property <bool> clickable;
+    callback clicked();
+    property <bool> idle;
+    property <int> moves;
+    property <int> seen;
+    background: black;
+    init => { UiState.tile-resized(root.stream.id, self.width / 1phx, self.height / 1phx); }
+    changed width => { UiState.tile-resized(root.stream.id, self.width / 1phx, self.height / 1phx); }
+    changed height => { UiState.tile-resized(root.stream.id, self.width / 1phx, self.height / 1phx); }
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.stream.frame;
+        image-fit: contain;
+    }
+    // Only runs while the overlay is shown.
+    Timer {
+        interval: 1s;
+        running: ta.has-hover && !root.idle;
+        triggered => {
+            if (root.moves == root.seen) {
+                root.idle = true;
+            }
+            root.seen = root.moves;
+        }
+    }
+    // The overlay is a child of the touch area, so hovering its buttons keeps it shown.
+    ta := TouchArea {
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.clicked(); }
+        changed mouse-x => {
+            root.moves += 1;
+            root.idle = false;
+        }
+        changed mouse-y => {
+            root.moves += 1;
+            root.idle = false;
+        }
+        if ta.has-hover && !root.idle: Rectangle {
+            Rectangle {
+                y: 0;
+                height: 56px;
+                background: @linear-gradient(180deg, #000000c0 0%, #00000000 100%);
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: root.stream.name;
+                            color: white;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.stream.info;
+                            color: #ffffffd0;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        OverlayButton {
+                            text: root.width >= 300px ? @tr("Stop watching") : "×";
+                            label: @tr("Stop watching");
+                            clicked => { UiState.stop-stream(root.stream.id); }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                y: parent.height - self.height;
+                height: 40px;
+                background: @linear-gradient(0deg, #000000c0 0%, #00000000 100%);
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-top: 6px;
+                    spacing: 6px;
+                    alignment: start;
+                    if root.width >= 260px: Text {
+                        text: @tr("Volume");
+                        color: #ffffffd0;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    Slider {
+                        accessible-label: @tr("Volume of {}", root.stream.name);
+                        width: min(120px, root.width - 64px);
+                        minimum: 0;
+                        maximum: 100;
+                        value: root.stream.volume;
+                        changed(v) => { UiState.stream-volume-changed(root.stream.id, v); }
+                    }
+                    Text {
+                        text: round(root.stream.volume) + "%";
+                        color: #ffffffd0;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Watched streams: one fills the view; several make a grid, or with one focused, a large
+// tile above a strip of small ones.
 component VideoView inherits VerticalLayout {
-    Rectangle {
+    area := Rectangle {
+        property <int> n: UiState.streams.length;
+        property <bool> focus-mode: n > 1 && UiState.focused >= 0 && UiState.focused < n;
+        property <length> gap: 4px;
+        // grid
+        property <int> cols: n <= 1 ? 1
+            : video-w(1) >= max(video-w(2), video-w(3), video-w(4)) ? 1
+            : video-w(2) >= max(video-w(3), video-w(4)) ? 2
+            : video-w(3) >= video-w(4) ? 3 : 4;
+        property <int> rows: ceil(n / cols);
+        property <length> cell-w: (self.width - (cols - 1) * gap) / cols;
+        property <length> cell-h: (self.height - (rows - 1) * gap) / rows;
+        // last grid row centered
+        property <length> last-x: (cols - (n - (rows - 1) * cols)) * (cell-w + gap) / 2;
+        // focus mode
+        property <length> strip-h: clamp(self.height / 5, 72px, 140px);
+        property <length> main-h: self.height - strip-h - gap;
+        property <length> thumb-w: min(strip-h * 16 / 9, (self.width - (n - 2) * gap) / max(1, n - 1));
+        property <length> strip-x: (self.width - (n - 1) * thumb-w - (n - 2) * gap) / 2;
+        // Width of a 16:9 picture in a grid tile with c columns.
+        pure function video-w(c: int) -> length {
+            min((area.width - (c - 1) * area.gap) / c, (area.height - (ceil(area.n / c) - 1) * area.gap) / ceil(area.n / c) * 16 / 9)
+        }
         background: black;
         vertical-stretch: 1;
-        init => { UiState.view-resized(self.width / 1phx, self.height / 1phx); }
-        changed width => { UiState.view-resized(self.width / 1phx, self.height / 1phx); }
-        changed height => { UiState.view-resized(self.width / 1phx, self.height / 1phx); }
-        Image {
-            width: 100%;
-            height: 100%;
-            source: UiState.frame;
-            image-fit: contain;
+        for s[i] in UiState.streams: StreamTile {
+            property <bool> big: i == UiState.focused;
+            property <int> slot: i < UiState.focused ? i : i - 1;  // index in the strip
+            x: !area.focus-mode ? mod(i, area.cols) * (area.cell-w + area.gap) + (floor(i / area.cols) == area.rows - 1 ? area.last-x : 0)
+                : big ? 0 : area.strip-x + slot * (area.thumb-w + area.gap);
+            y: !area.focus-mode ? floor(i / area.cols) * (area.cell-h + area.gap) : big ? 0 : area.main-h + area.gap;
+            width: !area.focus-mode ? area.cell-w : big ? area.width : area.thumb-w;
+            height: !area.focus-mode ? area.cell-h : big ? area.main-h : area.strip-h;
+            stream: s;
+            clickable: area.n > 1;
+            clicked => { UiState.focused = big && area.focus-mode ? -1 : i; }
         }
     }
     Rectangle {
@@ -318,11 +482,15 @@ component VideoView inherits VerticalLayout {
             padding-left: 12px;
             spacing: 8px;
             Text {
-                text: UiState.watching-name;
+                text: area.n == 1 ? UiState.streams[0].name : area.focus-mode ? UiState.streams[UiState.focused].name : @tr("{} streams", area.n);
                 color: Theme.text;
                 vertical-alignment: center;
                 overflow: elide;
                 horizontal-stretch: 1;
+            }
+            if area.focus-mode: Button {
+                text: @tr("Show all");
+                clicked => { UiState.focused = -1; }
             }
             if root.width >= 400px: Text {
                 text: @tr("Volume");
@@ -352,7 +520,7 @@ component VideoView inherits VerticalLayout {
 
 export component MainArea inherits Rectangle {
     background: Theme.surface;
-    property <int> view: UiState.settings-open ? 1 : UiState.add-server-open ? 5 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.watching != "" ? 3 : 0;
+    property <int> view: UiState.settings-open ? 1 : UiState.add-server-open ? 5 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.streams.length > 0 ? 3 : 0;
     if view == 0: VerticalLayout {
         padding: 20px;
         spacing: 12px;

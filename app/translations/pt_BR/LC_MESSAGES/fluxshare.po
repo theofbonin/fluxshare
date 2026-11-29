@@ -218,3 +218,15 @@ msgstr "Nenhum canal de voz"
 
 msgid "Update to v{}"
 msgstr "Atualizar para v{}"
+
+msgid "Stop watching"
+msgstr "Parar de assistir"
+
+msgid "Volume of {}"
+msgstr "Volume de {}"
+
+msgid "{} streams"
+msgstr "{} transmissões"
+
+msgid "Show all"
+msgstr "Mostrar todas"

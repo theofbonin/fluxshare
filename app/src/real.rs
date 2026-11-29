@@ -2,8 +2,9 @@
 //! (portal screencast, per-app audio). Long operations run in tasks that report back through
 //! [`Internal`] so the command loop never blocks on the user or the network for long.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fluxer_api::{BrowserLogin, Event as GwEvent, GatewayHandle, Instance, LoginOutcome, Snapshot};
 use media::{Call, CallEvent, Encoder, PixelFormat, ShareHandle, ShareOptions, VideoFrame};
@@ -30,6 +31,8 @@ enum Internal {
     Picked(u64, capture::SourceKind, anyhow::Result<capture::Capture>),
     CaptureEnded(u64),
     WatchEnded(u64),
+    /// Write the stream volumes changed since the last save.
+    SaveVolumes,
 }
 
 struct Voice {
@@ -95,7 +98,13 @@ struct Watching {
     epoch: u64,
     task: JoinHandle<()>,
     identity: String,
+    /// Account id of the streamer (stream volumes are remembered per account).
+    user_id: String,
+    stream_key: String,
     size: watch::Sender<(u32, u32)>,
+    /// This stream's own volume; the playback volume is `master * stream_volume`.
+    stream_volume: f32,
+    /// Playback volume.
     volume: watch::Sender<f32>,
     /// false = the view is hidden: pause the video (audio keeps playing).
     visible: watch::Sender<bool>,
@@ -127,9 +136,16 @@ struct State {
     #[cfg(windows)]
     sources: Option<(capture::SourceKind, Vec<capture::Source>)>,
     share: Option<Share>,
-    watching: Option<Watching>,
+    /// Watched streams, in the order they were added.
+    watching: Vec<Watching>,
+    /// Last tile size reported: the first target size of a new stream.
     view_size: (u32, u32),
+    /// Master volume.
     volume: f32,
+    /// The watch view is visible (applies to every stream).
+    watch_visible: bool,
+    /// Stream volumes changed but not saved yet (user id -> volume); a save is scheduled.
+    unsaved_volumes: HashMap<String, f32>,
     preview: bool,
     preview_size: (u32, u32),
 }
@@ -166,9 +182,11 @@ impl Backend for RealBackend {
             #[cfg(windows)]
             sources: None,
             share: None,
-            watching: None,
+            watching: Vec::new(),
             view_size: (0, 0),
             volume: 1.0,
+            watch_visible: true,
+            unsaved_volumes: HashMap::new(),
             preview: preview_enabled(),
             preview_size: (320, 180),
         };
@@ -313,16 +331,32 @@ impl State {
             UiCommand::StopShare => self.stop_share().await,
             UiCommand::Watch(identity) => self.watch(identity).await,
             UiCommand::StopWatch => self.stop_watch(),
+            UiCommand::Unwatch(identity) => self.unwatch(&identity),
             UiCommand::SetVolume(v) => {
                 self.volume = v;
-                if let Some(w) = &self.watching {
-                    w.volume.send_replace(v);
+                for w in &self.watching {
+                    w.volume.send_replace(v * w.stream_volume);
                 }
             }
-            UiCommand::ViewSize { width, height } => {
+            UiCommand::SetStreamVolume { id, volume } => {
+                let Some(w) = self.watching.iter_mut().find(|w| w.identity == id) else { return };
+                w.stream_volume = volume;
+                w.volume.send_replace(self.volume * volume);
+                // Debounced: a slider drag sends many values.
+                let schedule = self.unsaved_volumes.is_empty();
+                self.unsaved_volumes.insert(w.user_id.clone(), volume);
+                if schedule {
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let _ = tx.send(Internal::SaveVolumes);
+                    });
+                }
+            }
+            UiCommand::TileSize { id, width, height } => {
                 self.view_size = (width, height);
-                if let Some(w) = &self.watching {
-                    w.size.send_replace((width, height));
+                if let Some(w) = self.watching.iter().find(|w| w.identity == id) {
+                    w.size.send_if_modified(|s| std::mem::replace(s, (width, height)) != (width, height));
                 }
             }
             UiCommand::SetQuality(q) => self.quality = q,
@@ -331,7 +365,8 @@ impl State {
                 save_setting_value(ENCODER, encoder_key(e));
             }
             UiCommand::SetWatchVisible(on) => {
-                if let Some(w) = &self.watching {
+                self.watch_visible = on;
+                for w in &self.watching {
                     w.visible.send_replace(on);
                 }
             }
@@ -611,10 +646,14 @@ impl State {
 
     /// Spec: when the publisher's `self_stream` goes false, stop watching.
     fn check_watched_still_live(&mut self, snap: &Snapshot) {
-        let Some(w) = &self.watching else { return };
-        let live = self.find_member(snap, &w.identity).is_some_and(|m| m.self_stream);
-        if !live {
-            self.stop_watch();
+        let ended: Vec<String> = self
+            .watching
+            .iter()
+            .filter(|w| !self.find_member(snap, &w.identity).is_some_and(|m| m.self_stream))
+            .map(|w| w.identity.clone())
+            .collect();
+        for identity in ended {
+            self.unwatch(&identity);
         }
     }
 
@@ -652,9 +691,10 @@ impl State {
     async fn quit(&mut self) {
         self.cancel_login();
         self.share = None; // stops capture + audio; leaving the room unpublishes
-        if let Some(w) = self.watching.take() {
+        for w in self.watching.drain(..) {
             w.task.abort();
         }
+        self.save_volumes();
         self.pending_window = None;
         self.call_rx = None;
         let call = self.voice.take().and_then(|v| v.call);
@@ -682,11 +722,7 @@ impl State {
     async fn on_call(&mut self, ev: CallEvent) {
         match ev {
             CallEvent::StreamStarted { .. } => {}
-            CallEvent::StreamEnded { identity } => {
-                if self.watching.as_ref().is_some_and(|w| w.identity == identity) {
-                    self.stop_watch();
-                }
-            }
+            CallEvent::StreamEnded { identity } => self.unwatch(&identity),
             CallEvent::Disconnected(msg) => {
                 self.leave_voice().await;
                 self.ui.send(Ev::Left);
@@ -835,10 +871,11 @@ impl State {
                 }
             }
             Internal::WatchEnded(epoch) => {
-                if self.watching.as_ref().is_some_and(|w| w.epoch == epoch) {
-                    self.stop_watch();
+                if let Some(identity) = self.watching.iter().find(|w| w.epoch == epoch).map(|w| w.identity.clone()) {
+                    self.unwatch(&identity);
                 }
             }
+            Internal::SaveVolumes => self.save_volumes(),
         }
     }
 
@@ -1040,6 +1077,9 @@ impl State {
     // ---- watch ----
 
     async fn watch(&mut self, identity: String) {
+        if self.watching.iter().any(|w| w.identity == identity) {
+            return;
+        }
         let snap = self.snapshot();
         let Some(m) = self.find_member(&snap, &identity) else {
             return self.ui.send(Ev::Error(tr!("Join this voice channel to watch.").into()));
@@ -1047,8 +1087,7 @@ impl State {
         let (Some(key), true) = (m.stream_key.clone(), m.self_stream) else {
             return self.ui.send(Ev::Error(tr!("That user is not streaming.").into()));
         };
-        let name = m.display_name.clone();
-        self.stop_watch();
+        let (name, user_id) = (m.display_name.clone(), m.user_id.clone());
         let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) else {
             return self.ui.send(Ev::Error(tr!("Still connecting to voice.").into()));
         };
@@ -1057,18 +1096,23 @@ impl State {
             Ok(h) => h,
             Err(e) => return self.ui.send(Ev::Error(tr!("Could not watch: {}", format!("{e:#}")))),
         };
-        if let Some(gw) = &self.gw {
-            gw.set_viewing(vec![key]);
-        }
+        let stream_volume = self.unsaved_volumes.get(&user_id).copied().or_else(|| stream_volume(&user_id)).unwrap_or(1.0);
         handle.set_target_size(self.view_size.0, self.view_size.1);
-        handle.set_volume(self.volume);
+        handle.set_volume(self.volume * stream_volume);
+        handle.set_video_paused(!self.watch_visible);
         let (size, mut size_rx) = watch::channel(self.view_size);
-        let (volume, mut vol_rx) = watch::channel(self.volume);
-        let (visible, mut vis_rx) = watch::channel(true);
+        let (volume, mut vol_rx) = watch::channel(self.volume * stream_volume);
+        let (visible, mut vis_rx) = watch::channel(self.watch_visible);
         let epoch = self.next_epoch();
         let tx = self.tx.clone();
-        let mut sink = self.ui.frame_sink();
+        let ui = self.ui.clone();
+        let mut sink = self.ui.frame_sink(identity.clone());
+        let id = identity.clone();
         let task = tokio::spawn(async move {
+            // Source size and frame rate for the overlay, sent when they change.
+            let mut stats = tokio::time::interval(Duration::from_secs(1));
+            stats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let (mut last_at, mut last_frames, mut shown) = (Instant::now(), 0u64, (0, 0, 0));
             loop {
                 tokio::select! {
                     f = handle.next_frame() => match f {
@@ -1084,21 +1128,65 @@ impl State {
                     }
                     Ok(()) = vol_rx.changed() => handle.set_volume(*vol_rx.borrow_and_update()),
                     Ok(()) = vis_rx.changed() => handle.set_video_paused(!*vis_rx.borrow_and_update()),
+                    _ = stats.tick() => {
+                        let (w, h, frames) = handle.source_stats();
+                        let secs = last_at.elapsed().as_secs_f64().max(0.001);
+                        let fps = ((frames - last_frames) as f64 / secs).round() as u32;
+                        (last_at, last_frames) = (Instant::now(), frames);
+                        if (w, h, fps) != shown && w > 0 {
+                            shown = (w, h, fps);
+                            ui.send(Ev::WatchStats { user_id: id.clone(), width: w, height: h, fps });
+                        }
+                    }
                 }
             }
             let _ = tx.send(Internal::WatchEnded(epoch));
         });
-        self.watching = Some(Watching { epoch, task, identity: identity.clone(), size, volume, visible });
-        self.ui.send(Ev::WatchStarted { user_id: identity, name });
+        self.watching.push(Watching {
+            epoch,
+            task,
+            identity: identity.clone(),
+            user_id,
+            stream_key: key,
+            size,
+            stream_volume,
+            volume,
+            visible,
+        });
+        self.send_viewing();
+        self.ui.send(Ev::WatchStarted { user_id: identity, name, volume: stream_volume });
     }
 
+    /// Stops watching every stream.
     fn stop_watch(&mut self) {
-        let Some(w) = self.watching.take() else { return };
-        w.task.abort(); // drops the WatchHandle: unsubscribes
-        if let Some(gw) = &self.gw {
-            gw.set_viewing(vec![]);
+        let ids: Vec<String> = self.watching.iter().map(|w| w.identity.clone()).collect();
+        for identity in ids {
+            self.unwatch(&identity);
         }
-        self.ui.send(Ev::WatchEnded);
+    }
+
+    fn unwatch(&mut self, identity: &str) {
+        let Some(i) = self.watching.iter().position(|w| w.identity == identity) else { return };
+        let w = self.watching.remove(i);
+        w.task.abort(); // drops the WatchHandle: unsubscribes
+        self.send_viewing();
+        if self.watching.is_empty() {
+            self.watch_visible = true; // the UI's visibility polling restarts with the next stream
+        }
+        self.ui.send(Ev::WatchEnded { user_id: w.identity });
+    }
+
+    /// Tells the gateway which streams we watch.
+    fn send_viewing(&self) {
+        if let Some(gw) = &self.gw {
+            gw.set_viewing(self.watching.iter().map(|w| w.stream_key.clone()).collect());
+        }
+    }
+
+    fn save_volumes(&mut self) {
+        for (user_id, v) in self.unsaved_volumes.drain() {
+            save_setting_value(&format!("{STREAM_VOLUME}{user_id}"), &format!("{v:.2}"));
+        }
     }
 
     // ---- UI lists ----
@@ -1239,6 +1327,8 @@ fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
 const MANUAL_WINDOW_AUDIO: &str = "manual_window_audio";
 const HW_DECODE: &str = "hw_decode";
 const PREVIEW: &str = "preview";
+/// `volume.<user id>=0.75`: remembered volume of a streamer.
+const STREAM_VOLUME: &str = "volume.";
 const ENCODER: &str = "encoder";
 const LANGUAGE: &str = "language";
 const LANGUAGES: [&str; 3] = ["system", "en", "pt"];
@@ -1287,6 +1377,11 @@ pub fn hw_decode_setting() -> bool {
 
 pub fn save_hw_decode(on: bool) {
     save_setting(HW_DECODE, on);
+}
+
+/// Remembered volume of a streamer (0.0 ..= 1.0), if any.
+fn stream_volume(user_id: &str) -> Option<f32> {
+    setting_value(&format!("{STREAM_VOLUME}{user_id}"))?.parse().ok().map(|v: f32| v.clamp(0.0, 1.0))
 }
 
 /// "Preview" of our own share (default: off).

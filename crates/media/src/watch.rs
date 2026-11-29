@@ -20,6 +20,10 @@ use crate::{Inner, is_screen_audio, is_screen_video, playback, yuv};
 pub(crate) struct Shared {
     /// Max output size packed as w << 32 | h; 0 = source size.
     target: AtomicU64,
+    /// Size of the last decoded frame before scaling, packed like `target`.
+    source: AtomicU64,
+    /// Frames decoded and shown (not counting paused ones).
+    frames: AtomicU64,
     /// f32 bits.
     volume: Arc<AtomicU32>,
     /// Peak |sample| of the last received 10 ms of audio, f32 bits, 0..1.
@@ -38,6 +42,8 @@ impl Shared {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             target: AtomicU64::new(0),
+            source: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
             volume: Arc::new(AtomicU32::new(1f32.to_bits())),
             peak: AtomicU32::new(0),
             slot: Mutex::new(None),
@@ -118,6 +124,9 @@ async fn video_loop(shared: Weak<Shared>, track: RemoteVideoTrack) {
         if shared.paused.load(Ordering::Relaxed) {
             continue; // frames still in flight, or black frames from the disabled track
         }
+        let (sw, sh) = (frame.buffer.width(), frame.buffer.height());
+        shared.source.store((sw as u64) << 32 | sh as u64, Ordering::Relaxed);
+        shared.frames.fetch_add(1, Ordering::Relaxed);
         let target = shared.target.load(Ordering::Relaxed);
         let max = ((target >> 32) as u32, target as u32);
         let Some(frame) = WatchFrame::new(frame.buffer, max) else { continue };
@@ -356,6 +365,13 @@ impl WatchHandle {
     /// Max output size (aspect kept, never upscaled). 0 x 0 = source size (the default).
     pub fn set_target_size(&self, width: u32, height: u32) {
         self.shared.target.store((width as u64) << 32 | height as u64, Ordering::Relaxed);
+    }
+
+    /// Source size of the stream (decoded, before scaling; 0 x 0 = nothing decoded yet) and the
+    /// number of frames decoded so far: sample it periodically for the frame rate.
+    pub fn source_stats(&self) -> (u32, u32, u64) {
+        let s = self.shared.source.load(Ordering::Relaxed);
+        ((s >> 32) as u32, s as u32, self.shared.frames.load(Ordering::Relaxed))
     }
 
     /// Pauses the video while the watch view is hidden: the SFU stops sending it (no download,

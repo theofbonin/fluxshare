@@ -95,7 +95,7 @@ component MemberRow inherits Rectangle {
     property <bool> watchable: m.live && !m.me;
     height: 24px;
     border-radius: 7px;
-    background: UiState.watching == m.id ? Theme.selected : (watchable && ta.has-hover) ? Theme.hover : transparent;
+    background: m.watched ? Theme.selected : (watchable && ta.has-hover) ? Theme.hover : transparent;
     HorizontalLayout {
         padding-left: 24px;
         padding-right: 6px;

@@ -1,5 +1,6 @@
 //! Fake backend: canned guilds/channels/members, fake login and an animated test pattern.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
@@ -43,7 +44,11 @@ fn world() -> Vec<Guild> {
             id: "g1",
             name: "Rust Gamers",
             channels: vec![
-                Channel { id: "c1", name: "General", members: vec![member("u1", "Alice", true), member("u2", "Bob", false)] },
+                Channel {
+                    id: "c1",
+                    name: "General",
+                    members: vec![member("u1", "Alice", true), member("u2", "Bob", false), member("u6", "Frank", true)],
+                },
                 Channel { id: "c2", name: "Gaming", members: vec![member("u3", "Carol", true)] },
                 Channel { id: "c3", name: "AFK", members: vec![] },
             ],
@@ -60,6 +65,13 @@ fn world() -> Vec<Guild> {
     ]
 }
 
+/// A fake watched stream.
+struct MockWatch {
+    id: String,
+    task: JoinHandle<()>,
+    size: watch::Sender<(u32, u32)>,
+}
+
 struct State {
     ui: UiSink,
     guilds: Vec<Guild>,
@@ -70,8 +82,10 @@ struct State {
     encoder: media::Encoder,
     manual_window_audio: bool,
     login_task: Option<JoinHandle<()>>,
-    watch_task: Option<JoinHandle<()>>,
-    view_size: watch::Sender<(u32, u32)>,
+    /// Watched streams, in the order they were added.
+    watches: Vec<MockWatch>,
+    /// Remembered stream volumes (in memory only).
+    volumes: HashMap<String, f32>,
     /// Watch view visible (hidden: the fake stream pauses like the real one).
     watch_visible: watch::Sender<bool>,
     sharing: bool,
@@ -92,8 +106,8 @@ impl Backend for MockBackend {
             encoder: crate::real::encoder_setting(),
             manual_window_audio: crate::real::manual_window_audio(),
             login_task: None,
-            watch_task: None,
-            view_size: watch::channel((1280, 720)).0,
+            watches: Vec::new(),
+            volumes: HashMap::new(),
             watch_visible: watch::channel(true).0,
             sharing: false,
             preview: crate::real::preview_enabled(),
@@ -105,6 +119,7 @@ impl Backend for MockBackend {
             st.handle(UiCommand::Join { guild_id: "g1".into(), channel_id: "c1".into() });
             st.handle(UiCommand::ShareScreen);
             st.handle(UiCommand::Watch("u1".into()));
+            st.handle(UiCommand::Watch("u6".into()));
         }
         while let Some(cmd) = cmds.recv().await {
             if matches!(cmd, UiCommand::Quit) {
@@ -221,13 +236,19 @@ impl State {
                     self.ui.send(Ev::Error(tr!("That user is not streaming.").into()));
                     return;
                 };
-                self.stop_watch();
-                self.ui.send(Ev::WatchStarted { user_id, name });
-                let mut sink = self.ui.frame_sink();
-                let mut size = self.view_size.subscribe();
-                self.watch_visible.send_replace(true);
+                if self.watches.iter().any(|w| w.id == user_id) {
+                    return;
+                }
+                if self.watches.is_empty() {
+                    self.watch_visible.send_replace(true);
+                }
+                let volume = self.volumes.get(&user_id).copied().unwrap_or(1.0);
+                self.ui.send(Ev::WatchStarted { user_id: user_id.clone(), name, volume });
+                let mut sink = self.ui.frame_sink(user_id.clone());
+                let (size_tx, mut size) = watch::channel((1280, 720));
                 let mut visible = self.watch_visible.subscribe();
-                self.watch_task = Some(tokio::spawn(async move {
+                let (ui, id) = (self.ui.clone(), user_id.clone());
+                let task = tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(33));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     let mut t = 0u32;
@@ -238,14 +259,31 @@ impl State {
                         }
                         let (w, h) = fit_16_9(*size.borrow_and_update());
                         sink.push(w, h, |px| test_pattern(px, w, h, t));
+                        if t.is_multiple_of(30) {
+                            ui.send(Ev::WatchStats { user_id: id.clone(), width: 1920, height: 1080, fps: 30 });
+                        }
                         t = t.wrapping_add(1);
                     }
-                }));
+                });
+                self.watches.push(MockWatch { id: user_id, task, size: size_tx });
             }
             UiCommand::StopWatch => self.stop_watch(),
+            UiCommand::Unwatch(id) => {
+                if let Some(i) = self.watches.iter().position(|w| w.id == id) {
+                    let w = self.watches.remove(i);
+                    w.task.abort();
+                    self.ui.send(Ev::WatchEnded { user_id: w.id });
+                }
+            }
             UiCommand::SetVolume(v) => debug_assert!((0.0..=1.0).contains(&v)),
-            UiCommand::ViewSize { width, height } => {
-                self.view_size.send_replace((width, height));
+            UiCommand::SetStreamVolume { id, volume } => {
+                debug_assert!((0.0..=1.0).contains(&volume));
+                self.volumes.insert(id, volume);
+            }
+            UiCommand::TileSize { id, width, height } => {
+                if let Some(w) = self.watches.iter().find(|w| w.id == id) {
+                    w.size.send_replace((width, height));
+                }
             }
             UiCommand::SetQuality(q) => self.quality = q,
             UiCommand::SetEncoder(e) => self.encoder = e,
@@ -323,9 +361,9 @@ impl State {
     }
 
     fn stop_watch(&mut self) {
-        if let Some(t) = self.watch_task.take() {
-            t.abort();
-            self.ui.send(Ev::WatchEnded);
+        for w in self.watches.drain(..) {
+            w.task.abort();
+            self.ui.send(Ev::WatchEnded { user_id: w.id });
         }
     }
 

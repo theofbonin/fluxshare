@@ -98,13 +98,37 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     });
     on!(on_stop_share, (), |app, s| Some(UiCommand::StopShare));
     on!(on_watch, (id), |app, s| {
-        (s.get_watching() != id).then(|| UiCommand::Watch(id.to_string()))
+        // Already watched: focus it (with several streams) instead.
+        match stream_index(&s, &id) {
+            None => Some(UiCommand::Watch(id.to_string())),
+            Some(i) => {
+                if s.get_streams().row_count() > 1 {
+                    s.set_focused(i as i32);
+                }
+                s.set_settings_open(false);
+                None
+            }
+        }
     });
     on!(on_close_watch, (), |app, s| {
         end_watch(&app);
         Some(UiCommand::StopWatch)
     });
+    on!(on_stop_stream, (id), |app, s| {
+        remove_stream(&app, &id);
+        Some(UiCommand::Unwatch(id.to_string()))
+    });
     on!(on_volume_changed, (v), |app, s| Some(UiCommand::SetVolume(v / 100.0)));
+    on!(on_stream_volume_changed, (id, v), |app, s| {
+        let streams = s.get_streams();
+        if let Some(i) = stream_index(&s, &id)
+            && let Some(mut row) = streams.row_data(i)
+        {
+            row.volume = v;
+            streams.set_row_data(i, row);
+        }
+        Some(UiCommand::SetStreamVolume { id: id.to_string(), volume: v / 100.0 })
+    });
     on!(on_toggle_fullscreen, (), |app, s| {
         set_fullscreen(&app, !s.get_fullscreen());
         None
@@ -131,13 +155,12 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     });
     on!(on_logout, (), |app, s| Some(UiCommand::Logout));
 
-    // Deduplicate view-size reports (layout can fire width and height changes separately).
-    let last = Rc::new(Cell::new((0u32, 0u32)));
-    on!(on_view_resized, (w, h), |app, s| {
+    // Tile sizes: the backend ignores repeated ones.
+    on!(on_tile_resized, (id, w, h), |app, s| {
         let size = (w.round().max(0.0) as u32, h.round().max(0.0) as u32);
-        (size.0 > 0 && size.1 > 0 && last.replace(size) != size)
-            .then_some(UiCommand::ViewSize { width: size.0, height: size.1 })
+        (size.0 > 0 && size.1 > 0).then(|| UiCommand::TileSize { id: id.to_string(), width: size.0, height: size.1 })
     });
+    // Deduplicate preview-size reports (layout can fire width and height changes separately).
     let last = Rc::new(Cell::new((0u32, 0u32)));
     on!(on_preview_resized, (w, h), |app, s| {
         let size = (w.round().max(0.0) as u32, h.round().max(0.0) as u32);
@@ -204,6 +227,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             if s.get_selected_guild() != guild_id.as_str() || !same_channels(&s.get_channels(), &channels) {
                 s.set_selected_guild(guild_id.into());
                 s.set_channels(channel_model(channels));
+                mark_watched(&s);
             }
             refresh_guild_name(&s);
         }
@@ -245,14 +269,34 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_sharing(false);
             s.set_preview_frame(Image::default());
         }
-        BackendEvent::WatchStarted { user_id, name } => {
-            s.set_frame(Image::default());
-            s.set_watching_name(name.into());
-            s.set_watching(user_id.into());
+        BackendEvent::WatchStarted { user_id, name, volume } => {
+            if stream_index(&s, &user_id).is_some() {
+                return;
+            }
+            if s.get_streams().row_count() == 0 {
+                s.set_streams(ModelRc::new(VecModel::<StreamItem>::default()));
+                start_visibility_timer(app);
+            }
+            let streams = s.get_streams();
+            let Some(model) = streams.as_any().downcast_ref::<VecModel<StreamItem>>() else { return };
+            model.push(StreamItem {
+                id: user_id.into(),
+                name: name.into(),
+                frame: Image::default(),
+                info: SharedString::new(),
+                volume: volume * 100.0,
+            });
             s.set_settings_open(false);
-            start_visibility_timer(app);
+            mark_watched(&s);
         }
-        BackendEvent::WatchEnded => end_watch(app),
+        BackendEvent::WatchEnded { user_id } => remove_stream(app, &user_id),
+        BackendEvent::WatchStats { user_id, width, height, fps } => {
+            let streams = s.get_streams();
+            let Some(i) = stream_index(&s, &user_id) else { return };
+            let Some(mut row) = streams.row_data(i) else { return };
+            row.info = format!("{width}×{height} · {fps} fps").into();
+            streams.set_row_data(i, row);
+        }
         BackendEvent::Error(e) => {
             s.set_login_busy(false);
             s.set_error_text(e.into());
@@ -260,11 +304,52 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
     }
 }
 
-/// Called on the UI thread with the latest decoded frame; the buffer is moved, not copied.
-pub fn show_frame(app: &AppWindow, buf: SharedPixelBuffer<Rgba8Pixel>) {
+/// Called on the UI thread with the latest decoded frame of stream `id`; the buffer is moved, not copied.
+pub fn show_frame(app: &AppWindow, id: &str, buf: SharedPixelBuffer<Rgba8Pixel>) {
     let s = app.global::<UiState>();
-    if !s.get_watching().is_empty() {
-        s.set_frame(Image::from_rgba8(buf));
+    let streams = s.get_streams();
+    let Some(i) = stream_index(&s, id) else { return };
+    if let Some(mut row) = streams.row_data(i) {
+        row.frame = Image::from_rgba8(buf);
+        streams.set_row_data(i, row);
+    }
+}
+
+fn stream_index(s: &UiState, id: &str) -> Option<usize> {
+    s.get_streams().iter().position(|t| t.id == id)
+}
+
+/// Removes a stream's tile; the last one closes the watch view.
+fn remove_stream(app: &AppWindow, id: &str) {
+    let s = app.global::<UiState>();
+    let Some(i) = stream_index(&s, id) else { return };
+    let streams = s.get_streams();
+    if streams.row_count() == 1 {
+        return end_watch(app);
+    }
+    if let Some(model) = streams.as_any().downcast_ref::<VecModel<StreamItem>>() {
+        model.remove(i);
+    }
+    let f = s.get_focused();
+    if f == i as i32 || streams.row_count() < 2 {
+        s.set_focused(-1);
+    } else if f > i as i32 {
+        s.set_focused(f - 1);
+    }
+    mark_watched(&s);
+}
+
+/// Highlights the watched members in the channel list.
+fn mark_watched(s: &UiState) {
+    let streams = s.get_streams();
+    for ch in s.get_channels().iter() {
+        for (i, mut m) in ch.members.iter().enumerate() {
+            let watched = streams.iter().any(|t| t.id == m.id);
+            if m.watched != watched {
+                m.watched = watched;
+                ch.members.set_row_data(i, m);
+            }
+        }
     }
 }
 
@@ -313,8 +398,9 @@ fn start_visibility_timer(app: &AppWindow) {
 fn end_watch(app: &AppWindow) {
     VISIBILITY_TIMER.with(|t| t.borrow_mut().take());
     let s = app.global::<UiState>();
-    s.set_watching(SharedString::new());
-    s.set_frame(Image::default());
+    s.set_streams(ModelRc::new(VecModel::<StreamItem>::default()));
+    s.set_focused(-1);
+    mark_watched(&s);
     set_fullscreen(app, false);
 }
 
@@ -342,7 +428,7 @@ fn channel_model(channels: Vec<ChannelInfo>) -> ModelRc<ChannelItem> {
             let members: Vec<MemberItem> = c
                 .members
                 .into_iter()
-                .map(|m| MemberItem { id: m.id.into(), name: m.name.into(), live: m.live, me: m.me })
+                .map(|m| MemberItem { id: m.id.into(), name: m.name.into(), live: m.live, me: m.me, watched: false })
                 .collect();
             ChannelItem { id: c.id.into(), name: c.name.into(), members: ModelRc::new(VecModel::from(members)) }
         })
@@ -413,6 +499,8 @@ mod tests {
         slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
 
         let app = AppWindow::new().unwrap();
+        let (tx, mut cmds) = tokio::sync::mpsc::unbounded_channel();
+        install(&app, tx);
         let pt = std::env::var("SCREENSHOT_LANG").is_ok_and(|l| l == "pt");
         crate::i18n::apply(if pt { 2 } else { 1 });
         let m = |id: &str, name: &str, live, me| MemberInfo { id: id.into(), name: name.into(), live, me };
@@ -441,27 +529,65 @@ mod tests {
         );
         apply(&app, BackendEvent::Joined { channel_id: "c1".into(), channel_name: "General".into() });
         apply(&app, BackendEvent::ShareStarted { status: "1920×1080 · 30 fps".into() });
-        apply(&app, BackendEvent::WatchStarted { user_id: "u1".into(), name: "Alice".into() });
-        let (fw, fh) = fit_16_9((w - 64 - 240, h - 44));
-        let mut frame = SharedPixelBuffer::<Rgba8Pixel>::new(fw, fh);
-        test_pattern(frame.make_mut_bytes(), fw, fh, 40);
-        show_frame(&app, frame);
+        apply(&app, BackendEvent::WatchStarted { user_id: "u1".into(), name: "Alice".into(), volume: 1.0 });
+        let frame = |t| {
+            let (fw, fh) = fit_16_9((w - 64 - 240, h - 44));
+            let mut frame = SharedPixelBuffer::<Rgba8Pixel>::new(fw, fh);
+            test_pattern(frame.make_mut_bytes(), fw, fh, t);
+            frame
+        };
+        show_frame(&app, "u1", frame(40));
         app.show().unwrap();
 
-        let mut buf = vec![Rgb8Pixel::default(); (w * h) as usize];
-        slint::platform::update_timers_and_animations();
-        window.draw_if_needed(|r| {
-            r.render(&mut buf, w as usize);
-        });
-
-        let path = if pt {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../target/ui-pt.png")
-        } else {
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/ui.png")
+        let render = |path: &str| {
+            let mut buf = vec![Rgb8Pixel::default(); (w * h) as usize];
+            slint::platform::update_timers_and_animations();
+            window.request_redraw();
+            window.draw_if_needed(|r| {
+                r.render(&mut buf, w as usize);
+            });
+            let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
+            enc.set_color(png::ColorType::Rgb);
+            let bytes: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+            enc.write_header().unwrap().write_image_data(&bytes).unwrap();
         };
-        let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
-        enc.set_color(png::ColorType::Rgb);
-        let bytes: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
-        enc.write_header().unwrap().write_image_data(&bytes).unwrap();
+        let target = concat!(env!("CARGO_MANIFEST_DIR"), "/../target");
+        render(&if pt { format!("{target}/ui-pt.png") } else { concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/ui.png").into() });
+
+        // Several streams (target/ui-grid.png, ui-focused.png, ui-overlay.png; -pt suffix in Portuguese).
+        let sfx = if pt { "-pt" } else { "" };
+        for (id, name, t) in [("u6", "Frank", 90), ("u3", "Carol", 140)] {
+            apply(&app, BackendEvent::WatchStarted { user_id: id.into(), name: name.into(), volume: 0.6 });
+            show_frame(&app, id, frame(t));
+        }
+        for id in ["u1", "u6", "u3"] {
+            apply(&app, BackendEvent::WatchStats { user_id: id.into(), width: 1920, height: 1080, fps: 30 });
+        }
+        render(&format!("{target}/ui-grid{sfx}.png"));
+        app.global::<UiState>().set_focused(1);
+        render(&format!("{target}/ui-focused{sfx}.png"));
+        // Hover the large tile.
+        let at = slint::LogicalPosition::new(500.0, 150.0);
+        window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: at });
+        render(&format!("{target}/ui-overlay{sfx}.png"));
+        // Clicking the volume slider must not change the focus; "Stop watching" removes that tile only.
+        let click = |x: f32, y: f32| {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let position = slint::LogicalPosition::new(x, y);
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+            slint::platform::update_timers_and_animations();
+        };
+        let s = app.global::<UiState>();
+        while cmds.try_recv().is_ok() {}
+        click(440.0, 420.0);
+        assert_eq!(s.get_focused(), 1);
+        assert!(matches!(cmds.try_recv(), Ok(UiCommand::SetStreamVolume { id, volume }) if id == "u6" && volume > 0.7));
+        click(905.0, 21.0);
+        assert!(matches!(cmds.try_recv(), Ok(UiCommand::Unwatch(id)) if id == "u6"));
+        assert_eq!(s.get_streams().row_count(), 2);
+        assert_eq!(s.get_focused(), -1);
+        assert!(s.get_streams().iter().all(|t| t.id != "u6"));
     }
 }
