@@ -10,7 +10,7 @@ use media::{Call, CallEvent, Encoder, PixelFormat, ShareHandle, ShareOptions, Vi
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::backend::{encoder_name, AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
+use crate::backend::{encoder_status, AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
 
 const INSTANCE: &str = "https://fluxer.com";
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -156,7 +156,7 @@ impl Backend for RealBackend {
             login_task: None,
             browser_login: None,
             mfa_ticket: None,
-            quality: Quality::P1080_30,
+            quality: Quality::default(),
             encoder: encoder_setting(),
             picking: None,
             pending_window: None,
@@ -855,7 +855,8 @@ impl State {
         self.picking = Some(epoch);
         #[cfg(windows)]
         {
-            // No system picker on Windows: offer our own list (a single screen is used directly).
+            // No system picker on Windows: always offer our own list (even a single screen),
+            // so nothing is captured before the user chose it.
             let list = match capture::list_sources(kind) {
                 Ok(l) if !l.is_empty() => l,
                 Ok(_) => {
@@ -867,9 +868,6 @@ impl State {
                     return self.ui.send(Ev::Error(format!("Listing sources failed: {e:#}")));
                 }
             };
-            if kind == capture::SourceKind::Screen && list.len() == 1 {
-                return self.spawn_pick(epoch, kind, Some(list[0].id.clone()));
-            }
             let title = match kind {
                 capture::SourceKind::Screen => "Share which screen?",
                 capture::SourceKind::Window => "Share which window?",
@@ -949,7 +947,8 @@ impl State {
             (true, _) => status += " · Audio: all apps",
             (false, _) => {}
         }
-        let status_line = move |e: Encoder| format!("{status} · {}", encoder_name(e));
+        let wanted = self.encoder;
+        let status_line = move |e: Encoder| format!("{status} · {}", encoder_status(wanted, e));
 
         let epoch = self.next_epoch();
         let (stop, mut stop_rx) = oneshot::channel::<()>();
@@ -1240,15 +1239,17 @@ fn encoder_key(e: Encoder) -> &'static str {
         Encoder::Vp8 => "vp8",
         Encoder::H264 => "h264",
         Encoder::Nvenc => "nvenc",
+        Encoder::Auto => "auto",
     }
 }
 
-/// Video encoder setting (default VP8; NVIDIA only where available).
+/// Video encoder setting (default Auto; NVIDIA only where available, else Auto).
 pub fn encoder_setting() -> Encoder {
     match setting_value(ENCODER).as_deref() {
+        Some("vp8") => Encoder::Vp8,
         Some("h264") => Encoder::H264,
         Some("nvenc") if media::nvenc_available() => Encoder::Nvenc,
-        _ => Encoder::Vp8,
+        _ => Encoder::Auto,
     }
 }
 

@@ -175,6 +175,15 @@ component SettingsView inherits Card {
                 font-size: 12px;
             }
             ChoiceRow {
+                title: "Auto";
+                note: "Picks the most stable encoder for your PC and quality.";
+                selected: UiState.encoder == 3;
+                clicked => {
+                    UiState.encoder = 3;
+                    UiState.set-encoder(3);
+                }
+            }
+            ChoiceRow {
                 title: "VP8";
                 note: "Works with every viewer. Uses the most CPU and memory.";
                 selected: UiState.encoder == 0;

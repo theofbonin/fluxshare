@@ -10,8 +10,10 @@ use tokio::sync::mpsc;
 
 use crate::ui::{self, AppWindow};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Quality {
+    /// Default: Fluxer's free tier, and cheap enough not to slow down a game on the same PC.
+    #[default]
     P720_30,
     P1080_30,
     P1080_60,
@@ -20,9 +22,9 @@ pub enum Quality {
 impl Quality {
     pub fn from_index(i: i32) -> Self {
         match i {
-            0 => Self::P720_30,
+            1 => Self::P1080_30,
             2 => Self::P1080_60,
-            _ => Self::P1080_30,
+            _ => Self::P720_30,
         }
     }
 
@@ -39,9 +41,10 @@ impl Quality {
 /// Settings order of the encoder choices (index in the UI).
 pub fn encoder_from_index(i: i32) -> media::Encoder {
     match i {
+        0 => media::Encoder::Vp8,
         1 => media::Encoder::H264,
         2 => media::Encoder::Nvenc,
-        _ => media::Encoder::Vp8,
+        _ => media::Encoder::Auto,
     }
 }
 
@@ -50,6 +53,7 @@ pub fn encoder_index(e: media::Encoder) -> i32 {
         media::Encoder::Vp8 => 0,
         media::Encoder::H264 => 1,
         media::Encoder::Nvenc => 2,
+        media::Encoder::Auto => 3,
     }
 }
 
@@ -59,6 +63,17 @@ pub fn encoder_name(e: media::Encoder) -> &'static str {
         media::Encoder::Vp8 => "VP8",
         media::Encoder::H264 => "H.264",
         media::Encoder::Nvenc => "NVIDIA H.264",
+        media::Encoder::Auto => "Auto",
+    }
+}
+
+/// Status-line text for the encoder: "VP8", or "Auto → VP8" / "NVIDIA H.264 → VP8" when the
+/// one in use differs from the setting (Auto, or a fallback).
+pub fn encoder_status(wanted: media::Encoder, used: media::Encoder) -> String {
+    if wanted == used {
+        encoder_name(used).to_owned()
+    } else {
+        format!("{} → {}", encoder_name(wanted), encoder_name(used))
     }
 }
 
@@ -300,5 +315,20 @@ impl FrameSink {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use media::Encoder;
+
+    #[test]
+    fn defaults_and_encoder_status() {
+        assert_eq!(Quality::default(), Quality::P720_30);
+        assert_eq!(encoder_from_index(encoder_index(Encoder::Auto)), Encoder::Auto);
+        assert_eq!(encoder_status(Encoder::Vp8, Encoder::Vp8), "VP8");
+        assert_eq!(encoder_status(Encoder::Auto, Encoder::Vp8), "Auto → VP8");
+        assert_eq!(encoder_status(Encoder::Nvenc, Encoder::Vp8), "NVIDIA H.264 → VP8");
     }
 }

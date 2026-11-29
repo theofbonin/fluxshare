@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::backend::{encoder_name, AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
+use crate::backend::{encoder_status, AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
 
 const ME: &str = "me";
 
@@ -87,7 +87,7 @@ impl Backend for MockBackend {
             user: String::new(),
             selected: String::new(),
             joined: None,
-            quality: Quality::P1080_30,
+            quality: Quality::default(),
             encoder: crate::real::encoder_setting(),
             manual_window_audio: crate::real::manual_window_audio(),
             login_task: None,
@@ -285,7 +285,8 @@ impl State {
         if let Some(a) = audio {
             status += &format!(" · Audio: {a}");
         }
-        status += &format!(" · {}", encoder_name(self.encoder));
+        let used = self.encoder.resolve(w, h);
+        status += &format!(" · {}", encoder_status(self.encoder, used));
         self.set_me_live(true);
         self.ui.send(Ev::ShareStarted { status });
         self.sharing = true;

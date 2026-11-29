@@ -79,6 +79,11 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     });
     #[cfg(windows)]
     on!(on_pick_source, (id), |app, s| {
+        // The list appears where the "Share window" button was: the second click of a
+        // double-click must not pick whatever window lands under the mouse.
+        if SOURCES_SHOWN.with(|t| t.get()).is_some_and(|t| t.elapsed() < PICK_GUARD) {
+            return;
+        }
         s.set_picking_source(false);
         Some(UiCommand::PickSource(id.to_string()))
     });
@@ -215,6 +220,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_source_title(title.into());
             s.set_settings_open(false);
             s.set_picking_source(true);
+            SOURCES_SHOWN.with(|t| t.set(Some(std::time::Instant::now())));
         }
         BackendEvent::ShareStarted { status } => {
             s.set_share_status(status.into());
@@ -254,6 +260,16 @@ pub fn show_preview(app: &AppWindow, buf: SharedPixelBuffer<Rgba8Pixel>) {
     if s.get_sharing() && s.get_preview() {
         s.set_preview_frame(Image::from_rgba8(buf));
     }
+}
+
+/// Clicks on the source picker this soon after it appeared are ignored (see `on_pick_source`).
+#[cfg(windows)]
+const PICK_GUARD: Duration = Duration::from_millis(500);
+
+#[cfg(windows)]
+thread_local! {
+    /// When the source picker was last shown.
+    static SOURCES_SHOWN: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 thread_local! {
