@@ -230,3 +230,6 @@ msgstr "{} transmissões"
 
 msgid "Show all"
 msgstr "Mostrar todas"
+
+msgid "Connecting…"
+msgstr "Conectando…"

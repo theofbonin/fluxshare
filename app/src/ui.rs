@@ -64,6 +64,9 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     });
     on!(on_select_guild, (id), |app, s| Some(UiCommand::SelectGuild(id.to_string())));
     on!(on_join_channel, (id), |app, s| {
+        // Show ourselves in the channel right away, greyed out until connected.
+        s.set_joining(id.clone());
+        mark_joining(&s);
         Some(UiCommand::Join { guild_id: s.get_selected_guild().to_string(), channel_id: id.to_string() })
     });
     on!(on_leave, (), |app, s| Some(UiCommand::Leave));
@@ -186,6 +189,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
         }
         BackendEvent::LoginError(e) => {
             s.set_login_busy(false);
+            s.set_connecting(false);
             if s.get_login_stage() == LoginStage::Browser {
                 s.set_login_stage(LoginStage::Start);
             }
@@ -197,6 +201,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_login_stage(LoginStage::Start);
             s.set_user_name(user_name.into());
             s.set_logged_in(true);
+            s.set_connecting(false);
         }
         BackendEvent::LoggedOut => {
             end_watch(app);
@@ -207,6 +212,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_sharing(false);
             s.set_preview_frame(Image::default());
             s.set_current_channel(SharedString::new());
+            s.set_joining(SharedString::new());
             s.set_selected_guild(SharedString::new());
             s.set_selected_guild_name(SharedString::new());
             s.set_guilds(ModelRc::default());
@@ -228,15 +234,20 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
                 s.set_selected_guild(guild_id.into());
                 s.set_channels(channel_model(channels));
                 mark_watched(&s);
+                mark_joining(&s);
             }
             refresh_guild_name(&s);
         }
         BackendEvent::Joined { channel_id, channel_name } => {
             s.set_current_channel(channel_id.into());
             s.set_current_channel_name(channel_name.into());
+            s.set_joining(SharedString::new());
+            mark_joining(&s);
         }
         BackendEvent::Left => {
             end_watch(app);
+            s.set_joining(SharedString::new());
+            mark_joining(&s);
             s.set_current_channel(SharedString::new());
             s.set_sharing(false);
             s.set_preview_frame(Image::default());
@@ -299,6 +310,10 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
         }
         BackendEvent::Error(e) => {
             s.set_login_busy(false);
+            if !s.get_joining().is_empty() {
+                s.set_joining(SharedString::new());
+                mark_joining(&s);
+            }
             s.set_error_text(e.into());
         }
     }
@@ -337,6 +352,35 @@ fn remove_stream(app: &AppWindow, id: &str) {
         s.set_focused(f - 1);
     }
     mark_watched(&s);
+}
+
+/// Our own row in the channel being joined: greyed out, added if the server has not reported
+/// it yet; removed (placeholder) or back to normal elsewhere.
+fn mark_joining(s: &UiState) {
+    let joining = s.get_joining();
+    for ch in s.get_channels().iter() {
+        let here = !joining.is_empty() && ch.id == joining;
+        let Some(members) = ch.members.as_any().downcast_ref::<VecModel<MemberItem>>() else { continue };
+        let mut has_me = false;
+        let mut i = 0;
+        while i < members.row_count() {
+            let mut m = members.row_data(i).expect("in range");
+            if m.me && m.id.is_empty() && !here {
+                members.remove(i); // placeholder
+                continue;
+            }
+            has_me |= m.me;
+            if m.me && m.connecting != here {
+                m.connecting = here;
+                members.set_row_data(i, m);
+            }
+            i += 1;
+        }
+        if here && !has_me {
+            let name = s.get_user_name();
+            members.push(MemberItem { id: SharedString::new(), name, live: false, me: true, watched: false, connecting: true });
+        }
+    }
 }
 
 /// Highlights the watched members in the channel list.
@@ -428,7 +472,7 @@ fn channel_model(channels: Vec<ChannelInfo>) -> ModelRc<ChannelItem> {
             let members: Vec<MemberItem> = c
                 .members
                 .into_iter()
-                .map(|m| MemberItem { id: m.id.into(), name: m.name.into(), live: m.live, me: m.me, watched: false })
+                .map(|m| MemberItem { id: m.id.into(), name: m.name.into(), live: m.live, me: m.me, watched: false, connecting: false })
                 .collect();
             ChannelItem { id: c.id.into(), name: c.name.into(), members: ModelRc::new(VecModel::from(members)) }
         })
@@ -589,5 +633,19 @@ mod tests {
         assert_eq!(s.get_streams().row_count(), 2);
         assert_eq!(s.get_focused(), -1);
         assert!(s.get_streams().iter().all(|t| t.id != "u6"));
+
+        // Joining another channel: ourselves listed there at once, greyed out (target/ui-joining.png).
+        while cmds.try_recv().is_ok() {}
+        s.invoke_join_channel("c2".into());
+        assert!(matches!(cmds.try_recv(), Ok(UiCommand::Join { channel_id, .. }) if channel_id == "c2"));
+        render(&format!("{target}/ui-joining{sfx}.png"));
+        apply(&app, BackendEvent::Left);
+        let gaming = s.get_channels().row_data(1).unwrap();
+        assert!(gaming.members.iter().all(|m| !m.me), "placeholder removed when the join fails");
+
+        // Startup with a saved token (target/ui-connecting.png).
+        s.set_logged_in(false);
+        s.set_connecting(true);
+        render(&format!("{target}/ui-connecting{sfx}.png"));
     }
 }

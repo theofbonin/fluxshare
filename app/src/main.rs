@@ -34,9 +34,12 @@ fn main() -> anyhow::Result<()> {
     app.global::<ui::UiState>().set_hw_decode(real::hw_decode_setting());
     media::set_hw_decode(real::hw_decode_setting());
     app.global::<ui::UiState>().set_encoder(backend::encoder_index(real::encoder_setting()));
+    // Saved session: show "Connecting…" instead of the login form until the gateway is ready.
+    let mock = has("--mock") || demo;
+    app.global::<ui::UiState>().set_connecting(!mock && fluxer_api::load_token().is_some());
     let sink = backend::UiSink::new(app.as_weak());
 
-    let done = if has("--mock") || demo {
+    let done = if mock {
         backend::spawn(mock::MockBackend::new(demo), rx, tx.clone(), sink)?.0
     } else {
         let (done, rt) = backend::spawn(real::RealBackend, rx, tx.clone(), sink)?;

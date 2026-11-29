@@ -2,6 +2,27 @@ import { Button, LineEdit, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiState, LoginStage } from "state.slint";
 
+// Startup with a saved token: shown until the gateway is ready (static, nothing animates).
+export component ConnectingScreen inherits Rectangle {
+    background: @linear-gradient(135deg, #182640, Theme.bg);
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        Text {
+            text: "FluxShare"; // no-tr
+            font-size: 30px;
+            font-weight: 700;
+            color: Theme.text;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: @tr("Connecting…");
+            color: Theme.muted;
+            horizontal-alignment: center;
+        }
+    }
+}
+
 export component LoginScreen inherits Rectangle {
     background: @linear-gradient(135deg, #182640, Theme.bg);
     VerticalLayout {

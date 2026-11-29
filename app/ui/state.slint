@@ -1,5 +1,6 @@
 export struct GuildItem { id: string, name: string, initials: string }
-export struct MemberItem { id: string, name: string, live: bool, me: bool, watched: bool }
+// connecting = our own row while joining that channel (shown greyed out).
+export struct MemberItem { id: string, name: string, live: bool, me: bool, watched: bool, connecting: bool }
 // A watched stream: info = "1920×1080 · 30 fps" (source size and rate), volume 0..100.
 export struct StreamItem { id: string, name: string, frame: image, info: string, volume: float }
 export struct ChannelItem { id: string, name: string, members: [MemberItem] }
@@ -15,6 +16,7 @@ export global UiState {
 
     // login
     in-out property <bool> logged-in;
+    in-out property <bool> connecting;            // startup with a saved token: connecting screen
     in-out property <LoginStage> login-stage;
     in-out property <bool> login-busy;
     in-out property <string> login-code;
@@ -28,6 +30,7 @@ export global UiState {
     in-out property <[ChannelItem]> channels;
     in-out property <string> current-channel;     // joined channel id, "" = none
     in-out property <string> current-channel-name;
+    in-out property <string> joining;             // channel id being joined, "" = none
     in-out property <string> error-text;
 
     // sharing

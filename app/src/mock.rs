@@ -82,6 +82,9 @@ struct State {
     encoder: media::Encoder,
     manual_window_audio: bool,
     login_task: Option<JoinHandle<()>>,
+    /// Reports the pending join as connected after `join_delay`.
+    join_task: Option<JoinHandle<()>>,
+    join_delay: Duration,
     /// Watched streams, in the order they were added.
     watches: Vec<MockWatch>,
     /// Remembered stream volumes (in memory only).
@@ -106,6 +109,8 @@ impl Backend for MockBackend {
             encoder: crate::real::encoder_setting(),
             manual_window_audio: crate::real::manual_window_audio(),
             login_task: None,
+            join_task: None,
+            join_delay: if self.demo { Duration::ZERO } else { Duration::from_millis(1500) },
             watches: Vec::new(),
             volumes: HashMap::new(),
             watch_visible: watch::channel(true).0,
@@ -172,6 +177,7 @@ impl State {
                 self.send_channels();
             }
             UiCommand::Join { guild_id, channel_id } => {
+                self.join_task.take().inspect(JoinHandle::abort);
                 self.remove_me();
                 let me = MemberInfo { id: ME.into(), name: self.user.clone(), live: false, me: true };
                 let name = self.channel_mut(&channel_id).map(|c| {
@@ -185,10 +191,16 @@ impl State {
                 self.stop_watch();
                 self.selected = guild_id;
                 self.joined = Some(channel_id.clone());
-                self.ui.send(Ev::Joined { channel_id, channel_name });
                 self.send_channels();
+                // Like a real join: listed at once, connected a moment later (instant in the demo).
+                let (ui, delay) = (self.ui.clone(), self.join_delay);
+                self.join_task = Some(tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    ui.send(Ev::Joined { channel_id, channel_name });
+                }));
             }
             UiCommand::Leave => {
+                self.join_task.take().inspect(JoinHandle::abort);
                 self.sharing = false;
                 self.update_preview();
                 self.stop_watch();
@@ -301,6 +313,7 @@ impl State {
             UiCommand::SetManualWindowAudio(on) => self.manual_window_audio = on,
             UiCommand::Quit => {}
             UiCommand::Logout => {
+                self.join_task.take().inspect(JoinHandle::abort);
                 self.sharing = false;
                 self.update_preview();
                 self.stop_watch();
