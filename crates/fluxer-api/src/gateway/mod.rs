@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -23,7 +24,7 @@ use model::Model;
 
 use crate::Instance;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// A (new) session is ready; the snapshot was rebuilt.
     Ready,
@@ -46,6 +47,32 @@ pub struct VoiceServer {
     pub guild_id: Option<String>,
     pub channel_id: Option<String>,
     pub e2ee_key: Option<String>,
+}
+
+/// A gateway frame with its payload left unparsed.
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    op: Option<u8>,
+    s: Option<u64>,
+    #[serde(borrow)]
+    t: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    d: Option<&'a RawValue>,
+}
+
+/// The VOICE_SERVER_UPDATE fields needed before deciding what to do with it.
+#[derive(Deserialize)]
+struct VoiceServerHead {
+    connection_id: Option<String>,
+    guild_id: Option<String>,
+    channel_id: Option<String>,
+    p2p: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct GatewayError {
+    code: Option<String>,
+    message: Option<String>,
 }
 
 enum Cmd {
@@ -94,6 +121,12 @@ impl GatewayHandle {
 
     pub fn state(&self) -> Snapshot {
         self.model.lock().unwrap().snap.clone()
+    }
+
+    /// Runs `f` on the current state under the lock, without cloning it. Keep `f` short: the
+    /// gateway task waits for the lock.
+    pub fn with_state<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> R {
+        f(&self.model.lock().unwrap().snap)
     }
 }
 
@@ -267,16 +300,19 @@ impl Conn {
                         Some(Err(e)) => { tracing::warn!("gateway socket error: {e}"); return Ok(Exit::Reconnect) }
                         None => return Ok(Exit::Reconnect),
                     };
-                    let p: Value = match serde_json::from_str(&text) {
+                    // Only the envelope is parsed here; `d` stays raw text until the handler
+                    // deserializes it straight into its typed struct (unknown events: never).
+                    let p: Envelope = match serde_json::from_str(&text) {
                         Ok(p) => p,
                         Err(e) => { tracing::warn!("bad gateway frame: {e}"); continue }
                     };
-                    match p["op"].as_u64() {
+                    let d = p.d.map_or("null", RawValue::get);
+                    match p.op {
                         Some(0) => {
-                            if let Some(s) = p["s"].as_u64() { self.seq = Some(s); }
-                            let t = p["t"].as_str().unwrap_or_default().to_owned();
+                            if let Some(s) = p.s { self.seq = Some(s); }
+                            let t = p.t.unwrap_or_default();
                             if t == "READY" || t == "RESUMED" { authed = true; }
-                            self.dispatch(&mut ws, &t, p.get("d").cloned().unwrap_or(Value::Null)).await?;
+                            self.dispatch(&mut ws, &t, d).await?;
                         }
                         Some(1) => send(&mut ws, json!({"op": 1, "d": self.seq})).await?,
                         Some(7) => {
@@ -292,7 +328,7 @@ impl Conn {
                             self.identify(&mut ws).await?;
                         }
                         Some(11) => acked = true,
-                        Some(12) => self.gateway_error(&mut ws, &p["d"]).await?,
+                        Some(12) => self.gateway_error(&mut ws, d).await?,
                         _ => {}
                     }
                 }
@@ -347,7 +383,7 @@ impl Conn {
         }
     }
 
-    async fn dispatch(&mut self, ws: &mut Ws, t: &str, d: Value) -> Result<()> {
+    async fn dispatch(&mut self, ws: &mut Ws, t: &str, d: &str) -> Result<()> {
         match t {
             "READY" => {
                 // A new session never carries over voice connections.
@@ -371,23 +407,29 @@ impl Conn {
         Ok(())
     }
 
-    async fn voice_server(&mut self, ws: &mut Ws, d: Value) -> Result<()> {
-        let conn_id = d["connection_id"].as_str().unwrap_or_default().to_owned();
+    async fn voice_server(&mut self, ws: &mut Ws, d: &str) -> Result<()> {
+        let head: VoiceServerHead = match serde_json::from_str(d) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("bad VOICE_SERVER_UPDATE: {e}");
+                return Ok(());
+            }
+        };
         let voice = {
             let mut m = self.model.lock().unwrap();
             let Some(v) = m.snap.voice.as_mut() else { return Ok(()) };
-            if let Some(g) = d["guild_id"].as_str()
-                && g != v.guild_id
+            if let Some(g) = &head.guild_id
+                && *g != v.guild_id
             {
                 return Ok(());
             }
-            v.connection_id = Some(conn_id);
-            if let Some(c) = d["channel_id"].as_str() {
-                v.channel_id = c.to_owned();
+            v.connection_id = Some(head.connection_id.unwrap_or_default());
+            if let Some(c) = head.channel_id {
+                v.channel_id = c;
             }
             v.clone()
         };
-        if d["p2p"].as_bool() == Some(true) {
+        if head.p2p == Some(true) {
             if self.p2p_retry {
                 // Step 2 of the SFU workaround: convert the channel to LiveKit.
                 return send(ws, voice_op(&voice, Some(false))).await;
@@ -398,16 +440,17 @@ impl Conn {
             return Ok(());
         }
         self.p2p_retry = false;
-        match serde_json::from_value::<VoiceServer>(d) {
+        match serde_json::from_str::<VoiceServer>(d) {
             Ok(vs) => self.emit(vec![Event::VoiceServer(vs)]).await,
             Err(e) => tracing::warn!("bad VOICE_SERVER_UPDATE: {e}"),
         }
         Ok(())
     }
 
-    async fn gateway_error(&mut self, ws: &mut Ws, d: &Value) -> Result<()> {
-        let code = d["code"].as_str().unwrap_or("UNKNOWN");
-        let message = d["message"].as_str().unwrap_or("Voice error");
+    async fn gateway_error(&mut self, ws: &mut Ws, d: &str) -> Result<()> {
+        let err = serde_json::from_str(d).unwrap_or(GatewayError { code: None, message: None });
+        let code = err.code.as_deref().unwrap_or("UNKNOWN");
+        let message = err.message.as_deref().unwrap_or("Voice error");
         tracing::warn!("gateway error {code}: {message}");
         let pending = {
             let m = self.model.lock().unwrap();

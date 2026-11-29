@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
 
 use super::Event;
 
@@ -45,7 +44,7 @@ pub struct VoiceChannel {
     pub members: Vec<VoiceMember>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VoiceMember {
     pub user_id: String,
     pub display_name: String,
@@ -195,15 +194,17 @@ pub(crate) struct Model {
 }
 
 impl Model {
-    /// Applies a dispatch (except VOICE_SERVER_UPDATE, handled by the connection) and returns UI events.
-    pub fn apply(&mut self, t: &str, d: Value) -> Vec<Event> {
+    /// Applies a dispatch (except VOICE_SERVER_UPDATE, handled by the connection) and returns UI
+    /// events. `d` is the raw JSON payload: it is deserialized straight into the typed structs
+    /// (unused fields are skipped without allocating), and not at all for other events.
+    pub fn apply(&mut self, t: &str, d: &str) -> Vec<Event> {
         let r = match t {
-            "READY" => serde_json::from_value(d).map(|r| self.ready(r)),
-            "GUILD_CREATE" | "GUILD_SYNC" => serde_json::from_value(d).map(|g| {
+            "READY" => serde_json::from_str(d).map(|r| self.ready(r)),
+            "GUILD_CREATE" | "GUILD_SYNC" => serde_json::from_str(d).map(|g| {
                 self.upsert_guild(g);
                 vec![Event::GuildsChanged]
             }),
-            "GUILD_UPDATE" => serde_json::from_value(d).map(|u: RawGuildUpdate| {
+            "GUILD_UPDATE" => serde_json::from_str(d).map(|u: RawGuildUpdate| {
                 let Some(g) = self.guild_mut(&u.id) else { return vec![] };
                 if let Some(f) = u.features {
                     g.voice_e2ee = has_voice_e2ee(&f);
@@ -216,7 +217,7 @@ impl Model {
                     None => vec![],
                 }
             }),
-            "GUILD_DELETE" => serde_json::from_value(d).map(|g: RawGuildDelete| {
+            "GUILD_DELETE" => serde_json::from_str(d).map(|g: RawGuildDelete| {
                 if g.unavailable {
                     if let Some(x) = self.guild_mut(&g.id) {
                         x.unavailable = true;
@@ -228,9 +229,9 @@ impl Model {
                 vec![Event::GuildsChanged]
             }),
             "CHANNEL_CREATE" | "CHANNEL_UPDATE" => {
-                serde_json::from_value(d).map(|c: RawChannel| self.upsert_channel(c))
+                serde_json::from_str(d).map(|c: RawChannel| self.upsert_channel(c))
             }
-            "CHANNEL_DELETE" => serde_json::from_value(d).map(|c: RawChannel| {
+            "CHANNEL_DELETE" => serde_json::from_str(d).map(|c: RawChannel| {
                 let gid = c.guild_id.unwrap_or_default();
                 match self.guild_mut(&gid) {
                     Some(g) => {
@@ -240,10 +241,17 @@ impl Model {
                     None => vec![],
                 }
             }),
-            "VOICE_STATE_UPDATE" => serde_json::from_value(d).map(|vs| self.voice_state(None, vs)),
-            "PASSIVE_UPDATES" => serde_json::from_value(d).map(|p: RawPassive| {
+            "VOICE_STATE_UPDATE" => serde_json::from_str(d).map(|vs| self.voice_state(None, vs)),
+            "PASSIVE_UPDATES" => serde_json::from_str(d).map(|p: RawPassive| {
                 let gid = p.guild_id;
-                p.voice_states.into_iter().flat_map(|vs| self.voice_state(Some(&gid), vs)).collect()
+                let mut events: Vec<Event> = vec![];
+                for e in p.voice_states.into_iter().flat_map(|vs| self.voice_state(Some(&gid), vs)) {
+                    // One event per affected channel for the whole batch.
+                    if !events.contains(&e) {
+                        events.push(e);
+                    }
+                }
+                events
             }),
             _ => Ok(vec![]),
         };
@@ -364,7 +372,8 @@ impl Model {
         vec![Event::GuildsChanged]
     }
 
-    /// Applies one voice state; returns `VoiceStatesChanged` for each affected channel.
+    /// Applies one voice state; returns `VoiceStatesChanged` for each affected channel (none
+    /// when the member entry is already exactly like this).
     pub fn voice_state(&mut self, gid: Option<&str>, vs: RawVoiceState) -> Vec<Event> {
         let Some(gid) = vs.guild_id.as_deref().or(gid).map(str::to_owned) else { return vec![] };
         let Some(uid) = vs.user_id.clone().or_else(|| vs.member.as_ref()?.user.as_ref().map(|u| u.id.clone()))
@@ -378,30 +387,48 @@ impl Model {
         let display_name = self.display_name(&gid, &uid);
         let Some(g) = self.guild_mut(&gid) else { return events };
         let conn = vs.connection_id.clone().unwrap_or_default();
-        let mut changed: Vec<Option<String>> = vec![];
+        let is_old = |m: &VoiceMember| if conn.is_empty() { m.user_id == uid } else { m.connection_id == conn };
+        let target = vs.channel_id.as_ref().and_then(|cid| g.voice_channels.iter().position(|c| &c.id == cid));
+        let member = target.map(|i| VoiceMember {
+            stream_key: vs.self_stream.then(|| format!("{gid}:{}:{conn}", g.voice_channels[i].id)),
+            user_id: uid.clone(),
+            display_name,
+            connection_id: conn.clone(),
+            self_mute: vs.self_mute,
+            self_deaf: vs.self_deaf,
+            self_stream: vs.self_stream,
+            viewer_stream_keys: vs.viewer_stream_keys,
+            e2ee_capable: vs.e2ee_capable,
+        });
 
+        // Unchanged (e.g. a periodic PASSIVE_UPDATES batch): the only entry for this connection
+        // is already in the target channel with the same data.
+        let olds: Vec<(usize, &VoiceMember)> = g
+            .voice_channels
+            .iter()
+            .enumerate()
+            .flat_map(|(i, c)| c.members.iter().filter(|m| is_old(m)).map(move |m| (i, m)))
+            .collect();
+        if let (Some(t), Some(new), [(i, old)]) = (target, &member, &olds[..])
+            && *i == t
+            && *old == new
+        {
+            return events;
+        }
+
+        let mut changed: Vec<Option<String>> = vec![];
         // Remove the old entry for this connection (or user, if no connection id).
         for ch in &mut g.voice_channels {
             let before = ch.members.len();
-            ch.members.retain(|m| if conn.is_empty() { m.user_id != uid } else { m.connection_id != conn });
+            ch.members.retain(|m| !is_old(m));
             if ch.members.len() != before {
                 changed.push(Some(ch.id.clone()));
             }
         }
-        if let Some(cid) = &vs.channel_id
-            && let Some(ch) = g.voice_channels.iter_mut().find(|c| &c.id == cid)
-        {
-            ch.members.push(VoiceMember {
-                stream_key: vs.self_stream.then(|| format!("{gid}:{cid}:{conn}")),
-                user_id: uid,
-                display_name,
-                connection_id: conn,
-                self_mute: vs.self_mute,
-                self_deaf: vs.self_deaf,
-                self_stream: vs.self_stream,
-                viewer_stream_keys: vs.viewer_stream_keys,
-                e2ee_capable: vs.e2ee_capable,
-            });
+        if let (Some(i), Some(member)) = (target, member) {
+            let ch = &mut g.voice_channels[i];
+            ch.members.push(member);
+            let cid = &ch.id;
             if !changed.contains(&Some(cid.clone())) {
                 changed.push(Some(cid.clone()));
             }
@@ -456,7 +483,11 @@ fn sort_channels(c: &mut [VoiceChannel]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    fn apply(m: &mut Model, t: &str, d: Value) -> Vec<Event> {
+        m.apply(t, &d.to_string())
+    }
 
     fn ready_json() -> Value {
         json!({
@@ -487,7 +518,7 @@ mod tests {
     #[test]
     fn parses_ready() {
         let mut m = Model::default();
-        assert!(matches!(m.apply("READY", ready_json())[..], [Event::Ready]));
+        assert!(matches!(apply(&mut m, "READY", ready_json())[..], [Event::Ready]));
         assert_eq!(m.session_id.as_deref(), Some("6f1d0b7c9a2e4f83b5c1d9e7a4f20b13"));
         let s = &m.snap;
         assert_eq!(s.user.as_ref().unwrap().display_name, "Me");
@@ -506,8 +537,9 @@ mod tests {
     #[test]
     fn lazy_guild_create_fills_unavailable() {
         let mut m = Model::default();
-        m.apply("READY", ready_json());
-        let ev = m.apply(
+        apply(&mut m, "READY", ready_json());
+        let ev = apply(
+            &mut m,
             "GUILD_CREATE",
             json!({"id": "1189375284394699999", "properties": {"name": "Late"},
                    "channels": [{"id": "9", "type": 2, "guild_id": "1189375284394699999", "name": "VC", "position": 0}],
@@ -523,13 +555,13 @@ mod tests {
     #[test]
     fn voice_state_move_and_leave() {
         let mut m = Model::default();
-        m.apply("READY", ready_json());
+        apply(&mut m, "READY", ready_json());
         let vs = |cid: Value| {
             json!({"guild_id": "1189375284394692608", "channel_id": cid, "user_id": "42", "connection_id": "c1",
                    "session_id": "other", "member": {"user": {"id": "42", "username": "bob"}, "nick": null, "roles": []},
                    "self_mute": true, "self_deaf": false, "self_stream": false, "viewer_stream_keys": ["a:b:c"]})
         };
-        let ev = m.apply("VOICE_STATE_UPDATE", vs(json!("1189375284394692611")));
+        let ev = apply(&mut m, "VOICE_STATE_UPDATE", vs(json!("1189375284394692611")));
         assert_eq!(ev.len(), 2);
         let g = &m.snap.guilds[0];
         assert!(g.voice_channels[0].members.is_empty());
@@ -538,14 +570,14 @@ mod tests {
         assert_eq!(bob.stream_key, None);
         assert_eq!(bob.viewer_stream_keys, ["a:b:c"]);
 
-        m.apply("VOICE_STATE_UPDATE", vs(Value::Null));
+        apply(&mut m, "VOICE_STATE_UPDATE", vs(Value::Null));
         assert!(m.snap.guilds[0].voice_channels.iter().all(|c| c.members.is_empty()));
     }
 
     #[test]
     fn own_voice_tracking() {
         let mut m = Model::default();
-        m.apply("READY", ready_json());
+        apply(&mut m, "READY", ready_json());
         m.snap.voice = Some(OwnVoice {
             guild_id: "1189375284394692608".into(),
             channel_id: "1189375284394692610".into(),
@@ -557,9 +589,9 @@ mod tests {
             json!({"guild_id": "1189375284394692608", "channel_id": cid, "user_id": "1189375284394692700",
                    "connection_id": "mine", "session_id": "6f1d0b7c9a2e4f83b5c1d9e7a4f20b13"})
         };
-        m.apply("VOICE_STATE_UPDATE", mine(json!("1189375284394692610")));
+        apply(&mut m, "VOICE_STATE_UPDATE", mine(json!("1189375284394692610")));
         assert_eq!(m.snap.voice.as_ref().unwrap().connection_id.as_deref(), Some("mine"));
-        let ev = m.apply("VOICE_STATE_UPDATE", mine(Value::Null));
+        let ev = apply(&mut m, "VOICE_STATE_UPDATE", mine(Value::Null));
         assert!(m.snap.voice.is_none());
         assert!(matches!(ev[0], Event::VoiceError(_)));
     }
@@ -567,16 +599,195 @@ mod tests {
     #[test]
     fn passive_updates_and_channel_events() {
         let mut m = Model::default();
-        m.apply("READY", ready_json());
-        m.apply(
+        apply(&mut m, "READY", ready_json());
+        apply(
+            &mut m,
             "PASSIVE_UPDATES",
             json!({"guild_id": "1189375284394692608", "channels": {},
                    "voice_states": [{"channel_id": null, "user_id": "42", "connection_id": "c1"}]}),
         );
         assert!(m.snap.guilds[0].voice_channels[0].members.is_empty());
-        m.apply("CHANNEL_UPDATE", json!({"id": "1189375284394692611", "type": 2, "guild_id": "1189375284394692608", "name": "Top", "position": -1}));
+        apply(&mut m, "CHANNEL_UPDATE", json!({"id": "1189375284394692611", "type": 2, "guild_id": "1189375284394692608", "name": "Top", "position": -1}));
         assert_eq!(m.snap.guilds[0].voice_channels[0].name, "Top");
-        m.apply("CHANNEL_DELETE", json!({"id": "1189375284394692611", "type": 2, "guild_id": "1189375284394692608"}));
+        apply(&mut m, "CHANNEL_DELETE", json!({"id": "1189375284394692611", "type": 2, "guild_id": "1189375284394692608"}));
         assert_eq!(m.snap.guilds[0].voice_channels.len(), 1);
+    }
+}
+
+/// Per-thread allocation tracking for the parsing tests (test binary only).
+#[cfg(test)]
+mod alloc_track {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CUR: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Track;
+
+    #[global_allocator]
+    static TRACK: Track = Track;
+
+    fn add(delta: isize) {
+        let _ = CUR.try_with(|c| {
+            let v = c.get() + delta;
+            c.set(v);
+            PEAK.with(|p| p.set(p.get().max(v)));
+        });
+    }
+
+    unsafe impl GlobalAlloc for Track {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            add(l.size() as isize);
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            add(-(l.size() as isize));
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            add(new as isize - l.size() as isize);
+            unsafe { System.realloc(p, l, new) }
+        }
+    }
+
+    /// Runs `f` and returns its result and the peak bytes allocated on this thread meanwhile.
+    pub fn peak<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let base = CUR.with(Cell::get);
+        PEAK.with(|p| p.set(base));
+        let r = f();
+        (r, (PEAK.with(Cell::get) - base) as usize)
+    }
+}
+
+#[cfg(test)]
+mod big_tests {
+    use super::alloc_track::peak;
+    use super::*;
+    use serde_json::{Value, json};
+
+    const GUILDS: usize = 60;
+    const CHANNELS: usize = 40; // every 4th is a voice channel
+    const MEMBERS: usize = 300;
+    const VOICE: usize = 25;
+
+    /// A READY frame shaped like the server's, with lots of fields we don't use.
+    fn big_ready_frame() -> String {
+        let guilds: Vec<Value> = (0..GUILDS)
+            .map(|g| {
+                let gid = format!("1189375284394{g:06}");
+                let channels: Vec<Value> = (0..CHANNELS)
+                    .map(|c| json!({"id": format!("{gid}{c:03}"), "type": if c % 4 == 0 { 2 } else { 0 },
+                        "guild_id": gid, "name": format!("channel-{c}"), "position": c, "parent_id": null,
+                        "topic": "x".repeat(80), "bitrate": 64000, "user_limit": 0, "rtc_region": null, "rtc_p2p": false,
+                        "permission_overwrites": [{"id": gid, "type": 0, "allow": "0", "deny": "1024"}]}))
+                    .collect();
+                let members: Vec<Value> = (0..MEMBERS)
+                    .map(|m| json!({"user": {"id": format!("77{g:04}{m:05}"), "username": format!("user{m}"),
+                        "global_name": format!("User {m}"), "avatar": "0123456789abcdef0123456789abcdef", "flags": 0},
+                        "nick": if m % 3 == 0 { Value::from(format!("nick{m}")) } else { Value::Null },
+                        "roles": [format!("{gid}1"), format!("{gid}2")], "joined_at": "2026-01-01T00:00:00.000Z",
+                        "mute": false, "deaf": false}))
+                    .collect();
+                let voice_states: Vec<Value> = (0..VOICE)
+                    .map(|v| json!({"guild_id": gid, "channel_id": format!("{gid}{:03}", (v % (CHANNELS / 4)) * 4),
+                        "user_id": format!("77{g:04}{v:05}"), "connection_id": format!("conn{v}"), "session_id": "other",
+                        "member": null, "mute": false, "deaf": false, "self_mute": v % 2 == 0, "self_deaf": false,
+                        "self_video": false, "self_stream": v % 5 == 0, "is_mobile": false, "suppress": false,
+                        "viewer_stream_keys": [], "e2ee_capable": true, "p2p": false, "version": 1}))
+                    .collect();
+                json!({"id": gid,
+                    "properties": {"id": gid, "name": format!("Guild {g}"), "icon": null, "owner_id": "1",
+                                   "features": ["VOICE_E2EE", "ANIMATED_ICON"], "description": "d".repeat(200)},
+                    "channels": channels, "members": members, "voice_states": voice_states,
+                    "roles": (0..30).map(|r| json!({"id": format!("{gid}{r}"), "name": format!("role{r}"),
+                        "permissions": "1071698660929", "color": 0, "position": r})).collect::<Vec<_>>(),
+                    "emojis": (0..50).map(|e| json!({"id": format!("{gid}{e}"), "name": format!("emoji{e}"),
+                        "animated": false})).collect::<Vec<_>>(),
+                    "stickers": [], "presences": [], "member_count": MEMBERS, "online_count": 10,
+                    "joined_at": "2026-01-01T00:00:00.000Z"})
+            })
+            .collect();
+        let d = json!({"session_id": "s", "version": 1,
+            "user": {"id": "1", "username": "me", "global_name": "Me"},
+            "users": (0..500).map(|u| json!({"id": format!("88{u:06}"), "username": format!("f{u}"),
+                "global_name": null, "avatar": null})).collect::<Vec<_>>(),
+            "private_channels": (0..300).map(|c| json!({"id": format!("99{c:06}"), "type": 1,
+                "recipient_ids": [format!("88{c:06}")], "last_message_id": "123456789012345678"})).collect::<Vec<_>>(),
+            "read_states": (0..2000).map(|r| json!({"id": format!("55{r:06}"), "last_message_id": "123456789012345678",
+                "mention_count": 0})).collect::<Vec<_>>(),
+            "guilds": guilds});
+        json!({"op": 0, "s": 1, "t": "READY", "d": d}).to_string()
+    }
+
+    /// Parsing READY straight into the typed structs needs a small fraction of the memory the
+    /// old Value tree + clone + from_value path needed, and gives the same result.
+    #[test]
+    fn big_ready_peak_allocation() {
+        let text = big_ready_frame();
+
+        let (old, old_peak) = peak(|| {
+            let p: Value = serde_json::from_str(&text).unwrap();
+            let d = p.get("d").cloned().unwrap();
+            serde_json::from_value::<RawReady>(d).unwrap()
+        });
+        let (new, new_peak) = peak(|| {
+            let p: crate::gateway::Envelope = serde_json::from_str(&text).unwrap();
+            serde_json::from_str::<RawReady>(p.d.unwrap().get()).unwrap()
+        });
+        eprintln!(
+            "READY {:.1} MB: Value path peak {:.1} MB, typed path peak {:.1} MB",
+            text.len() as f64 / 1e6,
+            old_peak as f64 / 1e6,
+            new_peak as f64 / 1e6
+        );
+        assert_eq!(old.guilds.len(), new.guilds.len());
+        assert!(new_peak * 4 < old_peak, "typed {new_peak} B vs Value {old_peak} B");
+
+        let mut m = Model::default();
+        let (events, apply_peak) = peak(|| {
+            let p: crate::gateway::Envelope = serde_json::from_str(&text).unwrap();
+            m.apply("READY", p.d.unwrap().get())
+        });
+        eprintln!("Model::apply(READY) peak {:.1} MB", apply_peak as f64 / 1e6);
+        assert!(matches!(events[..], [Event::Ready]));
+        assert_eq!(m.snap.guilds.len(), GUILDS);
+        let g = &m.snap.guilds[GUILDS - 1];
+        assert!(g.voice_e2ee);
+        assert_eq!(g.voice_channels.len(), CHANNELS / 4);
+        let in_voice: usize = g.voice_channels.iter().map(|c| c.members.len()).sum();
+        assert_eq!(in_voice, VOICE);
+        assert!(new_peak < text.len(), "typed parse should need less than the frame text");
+    }
+
+    /// A passive batch that repeats the known voice states changes nothing and emits nothing;
+    /// a real change emits one event per affected channel.
+    #[test]
+    fn passive_batch_unchanged_is_silent() {
+        let text = big_ready_frame();
+        let p: crate::gateway::Envelope = serde_json::from_str(&text).unwrap();
+        let ready: Value = serde_json::from_str(p.d.unwrap().get()).unwrap();
+        let mut m = Model::default();
+        m.apply("READY", p.d.unwrap().get());
+        let g = &ready["guilds"][0];
+        let mut batch = json!({"guild_id": g["id"], "voice_states": g["voice_states"]});
+        assert!(m.apply("PASSIVE_UPDATES", &batch.to_string()).is_empty());
+
+        // Two members of the same channel (0 and 10) and one elsewhere deafen: one event per channel.
+        for i in [0, 1, CHANNELS / 4] {
+            batch["voice_states"][i]["self_deaf"] = json!(true);
+        }
+        let ev = m.apply("PASSIVE_UPDATES", &batch.to_string());
+        let ch = |i: usize| Some(g["voice_states"][i]["channel_id"].as_str().unwrap().to_owned());
+        let gid = g["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            ev,
+            [
+                Event::VoiceStatesChanged { guild_id: gid.clone(), channel_id: ch(0) },
+                Event::VoiceStatesChanged { guild_id: gid, channel_id: ch(1) },
+            ]
+        );
     }
 }
