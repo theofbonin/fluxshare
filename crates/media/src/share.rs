@@ -1,5 +1,6 @@
 //! Publishing: screen-share video (BGRx/BGRA → I420 → VP8) and optional screen-share audio.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,9 @@ use livekit::webrtc::prelude::{I420Buffer, VideoRotation};
 use livekit::webrtc::rtp_parameters::DegradationPreference;
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
+use tokio::sync::Notify;
 
+use crate::watch::WatchFrame;
 use crate::yuv;
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -172,6 +175,7 @@ pub(crate) async fn publish(room: &Room, opts: ShareOptions) -> Result<(Publishe
             start: Instant::now(),
             video_state: Mutex::new(VideoState { scratch: Vec::new(), last: None }),
             audio_state: Mutex::new(AudioState { buf: [0; CHUNK], len: 0 }),
+            preview: Arc::default(),
         }),
     };
     Ok((Published { video: video_pub.sid(), audio: audio_sid }, handle))
@@ -191,6 +195,68 @@ struct ShareInner {
     start: Instant,
     video_state: Mutex<VideoState>,
     audio_state: Mutex<AudioState>,
+    preview: Arc<PreviewShared>,
+}
+
+/// Self-preview tap. Idle (one atomic load per pushed frame) unless a [`PreviewHandle`] exists.
+#[derive(Default)]
+struct PreviewShared {
+    on: AtomicBool,
+    /// Max output size packed as w << 32 | h; 0 = published size.
+    target: AtomicU64,
+    /// Minimum time between preview frames (set by [`ShareHandle::preview`]).
+    min_interval: Mutex<Duration>,
+    last: Mutex<Option<Instant>>,
+    slot: Mutex<Option<WatchFrame>>,
+    notify: Notify,
+}
+
+impl PreviewShared {
+    /// Called with every published frame while the preview is on.
+    fn offer(&self, frame: &I420Buffer) {
+        let now = Instant::now();
+        {
+            let mut last = self.last.lock().unwrap();
+            if last.is_some_and(|t| now.duration_since(t) < *self.min_interval.lock().unwrap()) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let target = self.target.load(Ordering::Relaxed);
+        let frame = WatchFrame::from_i420(frame, ((target >> 32) as u32, target as u32));
+        *self.slot.lock().unwrap() = Some(frame); // replaces an unconsumed frame
+        self.notify.notify_one();
+    }
+}
+
+/// While it exists, a downscaled copy of the published frames (exactly what viewers get:
+/// same size, crop and cursor) is made available at a reduced rate. Drop it to stop.
+pub struct PreviewHandle {
+    shared: Arc<PreviewShared>,
+}
+
+impl PreviewHandle {
+    /// Waits for the newest preview frame. Frames the caller was too slow for are dropped.
+    pub async fn next_frame(&mut self) -> WatchFrame {
+        loop {
+            if let Some(frame) = self.shared.slot.lock().unwrap().take() {
+                return frame;
+            }
+            self.shared.notify.notified().await;
+        }
+    }
+
+    /// Max output size (aspect kept, never upscaled). 0 x 0 = published size.
+    pub fn set_target_size(&self, width: u32, height: u32) {
+        self.shared.target.store((width as u64) << 32 | height as u64, Ordering::Relaxed);
+    }
+}
+
+impl Drop for PreviewHandle {
+    fn drop(&mut self) {
+        self.shared.on.store(false, Ordering::Relaxed);
+        self.shared.slot.lock().unwrap().take();
+    }
 }
 
 struct VideoState {
@@ -241,6 +307,10 @@ impl ShareHandle {
         }
         drop(st);
 
+        if s.preview.on.load(Ordering::Relaxed) {
+            s.preview.offer(&out);
+        }
+
         let frame = livekit::webrtc::video_frame::VideoFrame {
             rotation: VideoRotation::VideoRotation0,
             timestamp_us: s.start.elapsed().as_micros() as i64,
@@ -248,6 +318,16 @@ impl ShareHandle {
             buffer: out,
         };
         s.video.capture_frame(&frame);
+    }
+
+    /// Starts the self-preview: at most `max_fps` frames per second of the published video.
+    /// Only one preview at a time (a new one replaces the old one's frames).
+    pub fn preview(&self, max_fps: u32) -> PreviewHandle {
+        let p = &self.inner.preview;
+        *p.min_interval.lock().unwrap() = Duration::from_secs_f64(0.95 / max_fps.max(1) as f64);
+        *p.last.lock().unwrap() = None;
+        p.on.store(true, Ordering::Relaxed);
+        PreviewHandle { shared: p.clone() }
     }
 
     /// 48 kHz stereo interleaved PCM, any chunk size. Ignored when shared without audio.

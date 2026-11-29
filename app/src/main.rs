@@ -22,6 +22,7 @@ fn main() -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     ui::install(&app, tx.clone());
     app.global::<ui::UiState>().set_manual_window_audio(real::manual_window_audio());
+    app.global::<ui::UiState>().set_preview(real::preview_enabled());
     let sink = backend::UiSink::new(app.as_weak());
 
     let done = if has("--mock") || demo {

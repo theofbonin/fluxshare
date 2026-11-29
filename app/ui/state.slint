@@ -33,6 +33,8 @@ export global UiState {
     in-out property <bool> picking-source;
     in-out property <string> source-title;
     in-out property <[SourceItem]> sources;
+    in-out property <bool> preview;                // self-preview of our share (saved setting)
+    in-out property <image> preview-frame;
 
     // watching
     in-out property <string> watching;            // user id, "" = none
@@ -68,4 +70,6 @@ export global UiState {
     callback set-quality(int);
     callback set-manual-window-audio(bool);
     callback logout();
+    callback set-preview(bool);
+    callback preview-resized(float, float);        // physical pixels
 }

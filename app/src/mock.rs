@@ -5,12 +5,12 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::backend::{AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink};
+use crate::backend::{AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
 
 const ME: &str = "me";
 
 pub struct MockBackend {
-    /// Log in, join the first channel and watch a streamer right away (for testing/screenshots).
+    /// Log in, join the first channel, share and watch a streamer right away (for testing/screenshots).
     demo: bool,
 }
 
@@ -70,6 +70,10 @@ struct State {
     login_task: Option<JoinHandle<()>>,
     watch_task: Option<JoinHandle<()>>,
     view_size: watch::Sender<(u32, u32)>,
+    sharing: bool,
+    preview: bool,
+    preview_task: Option<JoinHandle<()>>,
+    preview_size: watch::Sender<(u32, u32)>,
 }
 
 impl Backend for MockBackend {
@@ -85,10 +89,15 @@ impl Backend for MockBackend {
             login_task: None,
             watch_task: None,
             view_size: watch::channel((1280, 720)).0,
+            sharing: false,
+            preview: crate::real::preview_enabled(),
+            preview_task: None,
+            preview_size: watch::channel((320, 180)).0,
         };
         if self.demo {
             st.handle(UiCommand::PasswordLogin { email: "demo@example.com".into(), password: "x".into() });
             st.handle(UiCommand::Join { guild_id: "g1".into(), channel_id: "c1".into() });
+            st.handle(UiCommand::ShareScreen);
             st.handle(UiCommand::Watch("u1".into()));
         }
         while let Some(cmd) = cmds.recv().await {
@@ -159,6 +168,8 @@ impl State {
                 self.send_channels();
             }
             UiCommand::Leave => {
+                self.sharing = false;
+                self.update_preview();
                 self.stop_watch();
                 self.remove_me();
                 self.joined = None;
@@ -186,6 +197,8 @@ impl State {
             #[cfg(windows)]
             UiCommand::PickSource(_) | UiCommand::CancelSourcePick => {}
             UiCommand::StopShare => {
+                self.sharing = false;
+                self.update_preview();
                 self.set_me_live(false);
                 self.ui.send(Ev::ShareStopped);
                 self.send_channels();
@@ -224,9 +237,18 @@ impl State {
                 self.view_size.send_replace((width, height));
             }
             UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::SetPreview(on) => {
+                self.preview = on;
+                self.update_preview();
+            }
+            UiCommand::PreviewSize { width, height } => {
+                self.preview_size.send_replace((width, height));
+            }
             UiCommand::SetManualWindowAudio(on) => self.manual_window_audio = on,
             UiCommand::Quit => {}
             UiCommand::Logout => {
+                self.sharing = false;
+                self.update_preview();
                 self.stop_watch();
                 self.remove_me();
                 self.joined = None;
@@ -250,7 +272,36 @@ impl State {
         }
         self.set_me_live(true);
         self.ui.send(Ev::ShareStarted { status });
+        self.sharing = true;
+        self.update_preview();
         self.send_channels();
+    }
+
+    /// Runs the fake self-preview (the shared test pattern) while sharing with preview on.
+    fn update_preview(&mut self) {
+        let want = self.sharing && self.preview;
+        if !want {
+            if let Some(t) = self.preview_task.take() {
+                t.abort();
+            }
+            return;
+        }
+        if self.preview_task.is_some() {
+            return;
+        }
+        let mut sink = self.ui.preview_sink();
+        let mut size = self.preview_size.subscribe();
+        self.preview_task = Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1) / PREVIEW_MAX_FPS);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut t = 0u32;
+            loop {
+                tick.tick().await;
+                let (w, h) = fit_16_9(*size.borrow_and_update());
+                sink.push(w, h, |px| test_pattern(px, w, h, t));
+                t = t.wrapping_add(3);
+            }
+        }));
     }
 
     fn stop_watch(&mut self) {

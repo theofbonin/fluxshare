@@ -3,7 +3,9 @@
 //! (440 Hz left, 660 Hz right) with E2EE; "sub" watches it via `Call::watch` at 960x540 and
 //! checks frame size, colours and audio level.
 //!
-//!   cargo run -p media --example loopback -- [both|pub|sub] [--wrong-key] [--disable-e2ee] [--secs N] [--url ws://..]
+//!   cargo run -p media --example loopback -- [both|pub|sub] [--wrong-key] [--disable-e2ee] [--preview] [--secs N] [--url ws://..]
+//!
+//! --preview: "pub" also runs the self-preview (15 fps, 320x180, converted to RGBA).
 //!
 //! Exit code 0 = expectations met. With --wrong-key nothing decodable may arrive, unless
 //! --disable-e2ee is also given (both sides then call `set_e2ee(false)` and send plaintext).
@@ -24,17 +26,19 @@ struct Args {
     role: String,
     wrong_key: bool,
     disable_e2ee: bool,
+    preview: bool,
     secs: u64,
     url: String,
 }
 
 fn args() -> Args {
-    let mut a = Args { role: "both".into(), wrong_key: false, disable_e2ee: false, secs: 10, url: "ws://127.0.0.1:7880/".into() };
+    let mut a = Args { role: "both".into(), wrong_key: false, disable_e2ee: false, preview: false, secs: 10, url: "ws://127.0.0.1:7880/".into() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--wrong-key" => a.wrong_key = true,
             "--disable-e2ee" => a.disable_e2ee = true,
+            "--preview" => a.preview = true,
             "--secs" => a.secs = it.next().and_then(|s| s.parse().ok()).unwrap_or(10),
             "--url" => a.url = it.next().unwrap_or(a.url),
             role => a.role = role.to_owned(),
@@ -59,13 +63,32 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
-async fn publisher(url: String, secs: u64, disable_e2ee: bool) -> Result<()> {
+async fn publisher(url: String, secs: u64, disable_e2ee: bool, preview: bool) -> Result<()> {
     let (call, _events) = Call::connect(&url, &token("pub"), Some(KEY.into())).await?;
     if disable_e2ee {
         call.set_e2ee(false).await;
     }
     let share = call.start_share(ShareOptions { with_audio: true, ..Default::default() }).await?;
 
+    let preview = preview.then(|| {
+        let mut p = share.preview(15);
+        p.set_target_size(320, 180);
+        tokio::spawn(async move {
+            let (mut n, mut red) = (0u32, true);
+            let mut buf = Vec::new();
+            loop {
+                let f = p.next_frame().await;
+                let (w, h) = (f.width(), f.height());
+                buf.resize((w * h * 4) as usize, 0);
+                f.write_rgba(&mut buf, w * 4);
+                red &= buf[0] > 200 && buf[1] < 60 && buf[2] < 60; // top-left bar is red
+                n += 1;
+                if n % 15 == 0 {
+                    println!("pub: preview {n} frames, {w}x{h}, colours ok: {red}");
+                }
+            }
+        })
+    });
     let video = share.clone();
     let stop = Instant::now() + Duration::from_secs(secs);
     let vthread = std::thread::spawn(move || {
@@ -124,6 +147,9 @@ async fn publisher(url: String, secs: u64, disable_e2ee: bool) -> Result<()> {
     let frames = tokio::task::spawn_blocking(move || vthread.join().unwrap()).await?;
     athread.join().unwrap();
     println!("pub: pushed {frames} frames, peak VmRSS {} MB", rss.await? / 1024);
+    if let Some(p) = preview {
+        p.abort();
+    }
     call.leave().await;
     Ok(())
 }
@@ -228,10 +254,10 @@ async fn subscriber(url: String, secs: u64, wrong_key: bool, disable_e2ee: bool)
 async fn main() -> Result<()> {
     let a = args();
     match a.role.as_str() {
-        "pub" => publisher(a.url, a.secs, a.disable_e2ee).await,
+        "pub" => publisher(a.url, a.secs, a.disable_e2ee, a.preview).await,
         "sub" => subscriber(a.url, a.secs, a.wrong_key, a.disable_e2ee).await,
         _ => {
-            let p = tokio::spawn(publisher(a.url.clone(), a.secs + 2, a.disable_e2ee));
+            let p = tokio::spawn(publisher(a.url.clone(), a.secs + 2, a.disable_e2ee, a.preview));
             tokio::time::sleep(Duration::from_millis(500)).await;
             let s = subscriber(a.url, a.secs, a.wrong_key, a.disable_e2ee).await;
             p.await??;

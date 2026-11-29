@@ -9,7 +9,7 @@ use livekit::prelude::*;
 use livekit::track::VideoQuality;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::native::yuv_helper;
-use livekit::webrtc::prelude::I420Buffer;
+use livekit::webrtc::prelude::{I420Buffer, VideoBuffer};
 use livekit::webrtc::video_frame::BoxVideoBuffer;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use tokio::sync::Notify;
@@ -163,6 +163,22 @@ impl WatchFrame {
         let tmp = Self { width: sw, height: sh, planes: src };
         yuv::scale_i420(&tmp.planes(), sw, sh, (y, u, v), (dw, dw / 2, dw / 2), dw, dh);
         Some(Self { width: dw, height: dh, planes: Planes::Scaled(data) })
+    }
+
+    /// A scaled copy of a frame we publish (self-preview). Always copies: the encoder keeps `src`.
+    pub(crate) fn from_i420(src: &I420Buffer, max: (u32, u32)) -> Self {
+        let (sw, sh) = (src.width(), src.height());
+        let (dw, dh) = yuv::fit((sw, sh), max);
+        let (dw, dh) = ((dw & !1).max(2), (dh & !1).max(2)); // packed chroma needs even dims
+        let (ylen, clen) = ((dw * dh) as usize, (dw / 2 * dh / 2) as usize);
+        let mut data = vec![0u8; ylen + 2 * clen];
+        let (y, rest) = data.split_at_mut(ylen);
+        let (u, v) = rest.split_at_mut(clen);
+        let (sy, su, sv) = src.data();
+        let (stride_y, stride_u, stride_v) = src.strides();
+        let planes = yuv::Planes { y: sy, u: su, v: sv, stride_y, stride_u, stride_v };
+        yuv::scale_i420(&planes, sw, sh, (y, u, v), (dw, dw / 2, dw / 2), dw, dh);
+        Self { width: dw, height: dh, planes: Planes::Scaled(data) }
     }
 
     fn planes(&self) -> yuv::Planes<'_> {

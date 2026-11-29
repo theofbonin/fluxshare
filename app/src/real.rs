@@ -10,7 +10,7 @@ use media::{Call, CallEvent, PixelFormat, ShareHandle, ShareOptions, VideoFrame}
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::backend::{AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink};
+use crate::backend::{AudioAppInfo, AudioChoice, Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, Quality, UiCommand, UiSink, PREVIEW_MAX_FPS};
 
 const INSTANCE: &str = "https://fluxer.com";
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -72,6 +72,20 @@ struct Share {
     epoch: u64,
     /// Dropping it stops the capture task (which owns the capture and app-audio streams).
     _stop: oneshot::Sender<()>,
+    handle: ShareHandle,
+    preview: Option<Preview>,
+}
+
+/// Self-preview of our share; dropping it stops the preview (no work left in media).
+struct Preview {
+    task: JoinHandle<()>,
+    size: watch::Sender<(u32, u32)>,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.task.abort(); // drops the PreviewHandle
+    }
 }
 
 struct Watching {
@@ -110,6 +124,8 @@ struct State {
     watching: Option<Watching>,
     view_size: (u32, u32),
     volume: f32,
+    preview: bool,
+    preview_size: (u32, u32),
 }
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
@@ -146,6 +162,8 @@ impl Backend for RealBackend {
             watching: None,
             view_size: (0, 0),
             volume: 1.0,
+            preview: preview_enabled(),
+            preview_size: (320, 180),
         };
         st.startup().await;
         loop {
@@ -292,6 +310,23 @@ impl State {
                 }
             }
             UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::SetPreview(on) => {
+                self.preview = on;
+                save_setting(PREVIEW, on);
+                let preview = match &self.share {
+                    Some(share) if on => Some(self.start_preview(&share.handle)),
+                    _ => None,
+                };
+                if let Some(share) = &mut self.share {
+                    share.preview = preview;
+                }
+            }
+            UiCommand::PreviewSize { width, height } => {
+                self.preview_size = (width, height);
+                if let Some(p) = self.share.as_ref().and_then(|s| s.preview.as_ref()) {
+                    p.size.send_replace((width, height));
+                }
+            }
             UiCommand::SetManualWindowAudio(on) => {
                 self.manual_window_audio = on;
                 save_manual_window_audio(on);
@@ -840,7 +875,8 @@ impl State {
             drop(audio);
             drop(cap);
         });
-        self.share = Some(Share { epoch, _stop: stop });
+        let preview = self.preview.then(|| self.start_preview(&handle));
+        self.share = Some(Share { epoch, _stop: stop, handle, preview });
 
         let mut status = format!("{width}×{height} · {fps} fps");
         match (has_audio, &audio_src) {
@@ -849,6 +885,29 @@ impl State {
             (false, _) => {}
         }
         self.ui.send(Ev::ShareStarted { status });
+    }
+
+    /// Shows a reduced-rate copy of the published frames (no SFU round trip).
+    fn start_preview(&self, handle: &ShareHandle) -> Preview {
+        let mut p = handle.preview(PREVIEW_MAX_FPS);
+        p.set_target_size(self.preview_size.0, self.preview_size.1);
+        let (size, mut size_rx) = watch::channel(self.preview_size);
+        let mut sink = self.ui.preview_sink();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    f = p.next_frame() => {
+                        let (w, h) = (f.width(), f.height());
+                        sink.push(w, h, |px| f.write_rgba(px, w * 4));
+                    }
+                    Ok(()) = size_rx.changed() => {
+                        let (w, h) = *size_rx.borrow_and_update();
+                        p.set_target_size(w, h);
+                    }
+                }
+            }
+        });
+        Preview { task, size }
     }
 
     async fn stop_share(&mut self) {
@@ -1040,18 +1099,41 @@ fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
 
 // ---- settings: ~/.config/fluxshare/settings ----
 
-const MANUAL_WINDOW_AUDIO: &str = "manual_window_audio=true";
+const MANUAL_WINDOW_AUDIO: &str = "manual_window_audio";
+const PREVIEW: &str = "preview";
 
 /// "Choose window audio manually" setting (default: off, audio is picked automatically).
 pub fn manual_window_audio() -> bool {
-    let Some(path) = config_dir().map(|d| d.join("settings")) else { return false };
-    std::fs::read_to_string(path).is_ok_and(|s| s.lines().any(|l| l.trim() == MANUAL_WINDOW_AUDIO))
+    setting(MANUAL_WINDOW_AUDIO)
 }
 
 fn save_manual_window_audio(on: bool) {
+    save_setting(MANUAL_WINDOW_AUDIO, on);
+}
+
+/// "Preview" of our own share (default: off).
+pub fn preview_enabled() -> bool {
+    setting(PREVIEW)
+}
+
+/// `key=true` lines of the settings file; anything else (or no file) is false.
+fn setting(key: &str) -> bool {
+    let Some(path) = config_dir().map(|d| d.join("settings")) else { return false };
+    std::fs::read_to_string(path).is_ok_and(|s| s.lines().any(|l| l.trim() == format!("{key}=true")))
+}
+
+/// Rewrites `key=…` in the settings file, keeping the other lines.
+fn save_setting(key: &str, on: bool) {
     let Some(dir) = config_dir() else { return };
-    let text = if on { MANUAL_WINDOW_AUDIO } else { "manual_window_audio=false" };
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join("settings"), format!("{text}\n"))) {
+    let path = dir.join("settings");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut text: String = old
+        .lines()
+        .filter(|l| l.split('=').next().map(str::trim) != Some(key))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    text += &format!("{key}={on}\n");
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
         tracing::warn!("saving settings: {e}");
     }
 }

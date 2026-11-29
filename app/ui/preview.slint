@@ -1,0 +1,35 @@
+import { Theme } from "theme.slint";
+import { UiState } from "state.slint";
+
+// Picture-in-picture of our own share ("what viewers see"), shown while sharing with Preview on.
+export component SelfPreview inherits Rectangle {
+    width: 240px;
+    height: 135px;
+    background: black;
+    border-width: 1px;
+    border-color: Theme.live;
+    init => { UiState.preview-resized(self.width / 1phx, self.height / 1phx); }
+    changed width => { UiState.preview-resized(self.width / 1phx, self.height / 1phx); }
+    changed height => { UiState.preview-resized(self.width / 1phx, self.height / 1phx); }
+    Image {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        source: UiState.preview-frame;
+        image-fit: contain;
+    }
+    Rectangle {
+        x: 4px;
+        y: 4px;
+        width: label.preferred-width + 8px;
+        height: 16px;
+        border-radius: 3px;
+        background: #000000a0;
+        label := Text {
+            text: "Preview";
+            color: white;
+            font-size: 10px;
+        }
+    }
+}

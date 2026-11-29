@@ -67,6 +67,10 @@ pub enum UiCommand {
     /// Physical pixel size of the video view; scale decoded frames to fit inside it.
     ViewSize { width: u32, height: u32 },
     SetQuality(Quality),
+    /// Self-preview of our own share on/off (saved in settings).
+    SetPreview(bool),
+    /// Physical pixel size of the self-preview view.
+    PreviewSize { width: u32, height: u32 },
     /// Window shares: ask which app's audio to include instead of choosing automatically.
     SetManualWindowAudio(bool),
     Logout,
@@ -142,6 +146,9 @@ pub enum BackendEvent {
     Error(String),
 }
 
+/// Self-preview rate cap: enough to check what viewers see, a fraction of the publishing cost.
+pub const PREVIEW_MAX_FPS: u32 = 12;
+
 /// A backend runs on the tokio thread until the command channel closes.
 pub trait Backend: Send + 'static {
     fn run(self, cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiSink) -> impl Future<Output = ()> + Send;
@@ -215,7 +222,16 @@ impl UiSink {
 
     /// One sink per watched stream.
     pub fn frame_sink(&self) -> FrameSink {
-        FrameSink { app: self.app.clone(), slot: Arc::default(), bufs: [None, None], next: 0 }
+        self.sink(ui::show_frame)
+    }
+
+    /// Sink for the self-preview of our own share.
+    pub fn preview_sink(&self) -> FrameSink {
+        self.sink(ui::show_preview)
+    }
+
+    fn sink(&self, show: fn(&AppWindow, Frame)) -> FrameSink {
+        FrameSink { app: self.app.clone(), show, slot: Arc::default(), bufs: [None, None], next: 0 }
     }
 }
 
@@ -225,6 +241,7 @@ type Frame = SharedPixelBuffer<Rgba8Pixel>;
 /// reused so steady-state playback neither allocates nor copies beyond the caller's own write.
 pub struct FrameSink {
     app: slint::Weak<AppWindow>,
+    show: fn(&AppWindow, Frame),
     slot: Arc<Mutex<Option<Frame>>>,
     bufs: [Option<Frame>; 2],
     next: usize,
@@ -244,10 +261,10 @@ impl FrameSink {
 
         let was_empty = self.slot.lock().unwrap().replace(buf).is_none();
         if was_empty {
-            let slot = self.slot.clone();
+            let (slot, show) = (self.slot.clone(), self.show);
             let _ = self.app.upgrade_in_event_loop(move |app| {
                 if let Some(buf) = slot.lock().unwrap().take() {
-                    ui::show_frame(&app, buf);
+                    show(&app, buf);
                 }
             });
         }

@@ -52,6 +52,10 @@ Same shape, with these refinements:
   Frames larger than width x height are scaled down (aspect kept). Frames arriving faster than
   `fps` are dropped before conversion.
 - `VideoFrame.format: PixelFormat::{Bgrx, Bgra}`.
+- `ShareHandle::preview(max_fps) -> PreviewHandle`: self-preview tap on the frames being
+  published (exact encoded size/crop/cursor, no SFU round trip). While the handle lives, at most
+  `max_fps` frames are scaled to `set_target_size` and offered through `next_frame()` (a
+  `WatchFrame`, latest only). Drop it to stop; when off the cost is one atomic load per frame.
 - Remote audio is **not** played via `PlatformAudio`: that opens the microphone and has no
   per-stream volume. Each watched stream gets its own PipeWire playback stream (Linux) or
   WASAPI shared-mode stream on the default device, reopened when it changes (Windows).

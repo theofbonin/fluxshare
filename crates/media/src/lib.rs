@@ -16,7 +16,7 @@ use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::prelude::*;
 use tokio::sync::mpsc;
 
-pub use share::{PixelFormat, ShareHandle, ShareOptions, VideoFrame};
+pub use share::{PixelFormat, PreviewHandle, ShareHandle, ShareOptions, VideoFrame};
 pub use watch::{WatchFrame, WatchHandle};
 
 /// libwebrtc (linked statically by this crate) ships weak `pw_*` stubs that override

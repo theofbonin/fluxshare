@@ -97,6 +97,12 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     });
     on!(on_set_quality, (i), |app, s| Some(UiCommand::SetQuality(Quality::from_index(i))));
     on!(on_set_manual_window_audio, (on), |app, s| Some(UiCommand::SetManualWindowAudio(on)));
+    on!(on_set_preview, (on), |app, s| {
+        if !on {
+            s.set_preview_frame(Image::default());
+        }
+        Some(UiCommand::SetPreview(on))
+    });
     on!(on_logout, (), |app, s| Some(UiCommand::Logout));
 
     // Deduplicate view-size reports (layout can fire width and height changes separately).
@@ -105,6 +111,12 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         let size = (w.round().max(0.0) as u32, h.round().max(0.0) as u32);
         (size.0 > 0 && size.1 > 0 && last.replace(size) != size)
             .then_some(UiCommand::ViewSize { width: size.0, height: size.1 })
+    });
+    let last = Rc::new(Cell::new((0u32, 0u32)));
+    on!(on_preview_resized, (w, h), |app, s| {
+        let size = (w.round().max(0.0) as u32, h.round().max(0.0) as u32);
+        (size.0 > 0 && size.1 > 0 && last.replace(size) != size)
+            .then_some(UiCommand::PreviewSize { width: size.0, height: size.1 })
     });
 }
 
@@ -144,6 +156,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_picking_audio(false);
             s.set_picking_source(false);
             s.set_sharing(false);
+            s.set_preview_frame(Image::default());
             s.set_current_channel(SharedString::new());
             s.set_selected_guild(SharedString::new());
             s.set_selected_guild_name(SharedString::new());
@@ -172,6 +185,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             end_watch(app);
             s.set_current_channel(SharedString::new());
             s.set_sharing(false);
+            s.set_preview_frame(Image::default());
             s.set_picking_audio(false);
             s.set_picking_source(false);
         }
@@ -195,7 +209,10 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_share_status(status.into());
             s.set_sharing(true);
         }
-        BackendEvent::ShareStopped => s.set_sharing(false),
+        BackendEvent::ShareStopped => {
+            s.set_sharing(false);
+            s.set_preview_frame(Image::default());
+        }
         BackendEvent::WatchStarted { user_id, name } => {
             s.set_frame(Image::default());
             s.set_watching_name(name.into());
@@ -215,6 +232,14 @@ pub fn show_frame(app: &AppWindow, buf: SharedPixelBuffer<Rgba8Pixel>) {
     let s = app.global::<UiState>();
     if !s.get_watching().is_empty() {
         s.set_frame(Image::from_rgba8(buf));
+    }
+}
+
+/// Like [`show_frame`], for the self-preview of our own share.
+pub fn show_preview(app: &AppWindow, buf: SharedPixelBuffer<Rgba8Pixel>) {
+    let s = app.global::<UiState>();
+    if s.get_sharing() && s.get_preview() {
+        s.set_preview_frame(Image::from_rgba8(buf));
     }
 }
 

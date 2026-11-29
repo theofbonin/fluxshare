@@ -1,6 +1,7 @@
 import { Button, CheckBox, ScrollView, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiState } from "state.slint";
+import { SelfPreview } from "preview.slint";
 
 component Card inherits Rectangle {
     in property <length> card-width: 320px;
@@ -220,5 +221,9 @@ export component MainArea inherits Rectangle {
     if view == 3: VideoView {
         width: 100%;
         height: 100%;
+    }
+    if UiState.sharing && UiState.preview && (view == 0 || view == 3): SelfPreview {
+        x: parent.width - self.width - 12px;
+        y: 12px;
     }
 }

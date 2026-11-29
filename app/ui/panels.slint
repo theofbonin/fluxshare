@@ -1,4 +1,4 @@
-import { Button, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiState, GuildItem, ChannelItem, MemberItem } from "state.slint";
 
@@ -132,6 +132,11 @@ component VoicePanel inherits Rectangle {
                 color: Theme.live;
                 font-size: 12px;
                 overflow: elide;
+            }
+            CheckBox {
+                text: "Preview";
+                checked <=> UiState.preview;
+                toggled => { UiState.set-preview(self.checked); }
             }
             Button {
                 text: "Stop sharing";
