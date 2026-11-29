@@ -44,6 +44,13 @@ Description: Lightweight Fluxer client for screen sharing
  Log in to Fluxer, join a voice channel, share your screen or a window
  (with that app's audio) and watch other people's streams.
 EOF
+# Refresh the desktop/icon caches so the app shows up in the app grid right away.
+printf '%s\n' '#!/bin/sh' \
+  'command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications' \
+  'command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor' \
+  'exit 0' > "$D/DEBIAN/postinst"
+cp "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
+chmod 755 "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
 dpkg-deb --build --root-owner-group "$D" "$DIST/fluxshare-$VERSION-amd64.deb" >/dev/null
 rm -rf "$D"
 

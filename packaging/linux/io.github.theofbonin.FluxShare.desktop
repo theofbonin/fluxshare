@@ -5,5 +5,5 @@ Comment=Lightweight Fluxer screen sharing
 Exec=fluxshare
 Icon=io.github.theofbonin.FluxShare
 Terminal=false
-Categories=Network;InstantMessaging;AudioVideo;
+Categories=Network;InstantMessaging;
 StartupWMClass=fluxshare
