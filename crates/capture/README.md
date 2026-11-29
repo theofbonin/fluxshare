@@ -123,13 +123,26 @@ Same API, plus Windows-only items: `Source`, `list_sources(kind)`, `Capture::pid
   titled, un-owned, not tool windows, not cloaked, not ours; id `w:<HWND>`) with title, exe name
   and PID. `pick(kind, Some(id))` opens one; `pick(Screen, None)` = main monitor.
   `restore_token()` returns the id.
-- Video: Windows.Graphics.Capture, free-threaded frame pool (2 BGRA buffers) on our own D3D11
-  device. The WGC callback only copies the frame into our texture; a `fluxshare-capture` thread
-  delivers the newest one at most `max_fps` times per second (also the last frame of a burst).
-  With `set_max_size`, frames are scaled on the GPU (D3D11 video processor) before the staging
-  readback; if the driver lacks it, full-size frames are sent (media scales on the CPU).
-  Cursor on, border off (Win 11), `MinUpdateInterval` = 1/fps (Win 11 24H2). `ended()` fires when
-  the window closes. `size()` follows resizes (the frame pool is recreated).
+- Video: Windows.Graphics.Capture, free-threaded frame pool (3 BGRA buffers) on our own D3D11
+  device. The WGC callback does no GPU work: it keeps only the newest frame (older ones go back
+  to the pool, so frames the pacer skips cost nothing). A `fluxshare-capture` thread delivers
+  the newest one at most `max_fps` times per second (also the last frame of a burst): GPU copy
+  into one of two staging textures, give the frame back, wait on a D3D11 fence (else poll
+  `Map(DO_NOT_WAIT)`), map, `on_frame`. No lock is held during the GPU wait or `on_frame`.
+- Pacing is tolerant: a frame up to 1/4 interval early is taken, and `on_frame` calls are
+  never closer than 0.97 × interval, so a consumer dropping frames faster than 0.95 × interval
+  never drops ours.
+- With `set_max_size`, frames are scaled on the GPU (D3D11 video processor) before the readback,
+  to an output size fixed for the share: a resized window is letterboxed (black bars) and the
+  output is refitted only once the new size has been stable for 500 ms (no encoder reset per
+  drag step). If the driver lacks the video processor, full-size frames are sent (media scales
+  on the CPU) and their size follows the window.
+- Cursor on, border off (Win 11), popups/menus of a shared window included (Win 11 24H2),
+  `MinUpdateInterval` = 0.9/fps (Win 11 24H2). `ended()` fires when the window closes. `size()`
+  follows resizes (the frame pool is recreated only when the content outgrows it or uses less
+  than half of it).
+- Games in exclusive fullscreen give black/no frames with window capture; share the monitor
+  instead (works for borderless and "fullscreen optimizations" games).
 - Audio: WASAPI process loopback (from Fluxer's `win-process-loopback`). `capture_app_audio(pid)`
   = INCLUDE mode on the process tree; a browser child process is moved up to the browser's main
   process. `capture_all_audio_except` = EXCLUDE mode on our own PID (Windows can exclude only one
@@ -137,6 +150,7 @@ Same API, plus Windows-only items: `Source`, `list_sources(kind)`, `Capture::pid
   callback (~10 ms). Capture thread registered with MMCSS "Audio".
   `list_audio_apps`/`playing_audio_apps` enumerate audio sessions of all active output devices.
 - `set_streaming_priority(true/false)`: process ABOVE_NORMAL, GPU scheduling priority HIGH
-  (`D3DKMTSetProcessSchedulingPriorityClass`), display kept on; restored on `false`.
+  (`D3DKMTSetProcessSchedulingPriorityClass`), display kept on; restored on `false` (unless
+  the user changed the priority meanwhile).
   `FLUXSHARE_NO_PRIORITY=1` disables it.
 - Check from Linux: `cargo check --target x86_64-pc-windows-msvc -p capture`.
