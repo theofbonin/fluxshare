@@ -895,8 +895,7 @@ impl State {
             Ok(h) => h,
             Err(e) => return self.ui.send(Ev::Error(format!("Could not publish the stream: {e:#}"))),
         };
-        // Windows: downscale on the GPU before the frame is read back.
-        #[cfg(windows)]
+        // Downscale on the GPU before the frame is read back.
         cap.set_max_size(width, height);
         // Windows: boost priority before the capture threads start.
         #[cfg(windows)]
