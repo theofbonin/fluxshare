@@ -260,7 +260,7 @@ async fn event_loop(
                 let watcher = inner.watchers.lock().unwrap().get(participant.identity().as_str()).cloned();
                 match watcher {
                     Some(w) if is_screen_video(&publication) || is_screen_audio(&publication) => {
-                        watch::on_track(&w, track)
+                        watch::on_track(&w, &publication, track)
                     }
                     // Not ours to watch (e.g. subscribed by an old watch): drop it.
                     _ => publication.set_subscribed(false),

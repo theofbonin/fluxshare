@@ -27,6 +27,9 @@ pub(crate) struct Shared {
     slot: Mutex<Option<WatchFrame>>,
     notify: Notify,
     closed: AtomicBool,
+    /// Video paused by [`WatchHandle::set_video_paused`]: the SFU stops forwarding, nothing is
+    /// decoded or scaled. Audio continues.
+    paused: AtomicBool,
     video_task: Mutex<Option<AbortHandle>>,
     audio_task: Mutex<Option<AbortHandle>>,
 }
@@ -40,6 +43,7 @@ impl Shared {
             slot: Mutex::new(None),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             video_task: Mutex::new(None),
             audio_task: Mutex::new(None),
         })
@@ -70,13 +74,17 @@ pub(crate) fn on_publication(shared: &Arc<Shared>, publication: &RemoteTrackPubl
     }
     // Already subscribed earlier (watch re-created): the event will not fire again.
     if let Some(track) = publication.track().filter(|_| publication.is_subscribed()) {
-        on_track(shared, track);
+        on_track(shared, publication, track);
     }
 }
 
-pub(crate) fn on_track(shared: &Arc<Shared>, track: RemoteTrack) {
+pub(crate) fn on_track(shared: &Arc<Shared>, publication: &RemoteTrackPublication, track: RemoteTrack) {
     if shared.closed.load(Ordering::Acquire) {
         return;
+    }
+    if matches!(track, RemoteTrack::Video(_)) {
+        // Paused before this (re)subscription completed: tell the SFU now.
+        publication.set_enabled(!shared.paused.load(Ordering::Relaxed));
     }
     let (slot, task) = match track {
         RemoteTrack::Video(t) => (&shared.video_task, tokio::spawn(video_loop(Arc::downgrade(shared), t))),
@@ -102,6 +110,9 @@ async fn video_loop(shared: Weak<Shared>, track: RemoteVideoTrack) {
     let mut stream = NativeVideoStream::new(track.rtc_track());
     while let Some(frame) = stream.next().await {
         let Some(shared) = shared.upgrade() else { break };
+        if shared.paused.load(Ordering::Relaxed) {
+            continue; // frames still in flight, or black frames from the disabled track
+        }
         let target = shared.target.load(Ordering::Relaxed);
         let max = ((target >> 32) as u32, target as u32);
         let Some(frame) = WatchFrame::new(frame.buffer, max) else { continue };
@@ -259,6 +270,25 @@ impl WatchHandle {
     /// Max output size (aspect kept, never upscaled). 0 x 0 = source size (the default).
     pub fn set_target_size(&self, width: u32, height: u32) {
         self.shared.target.store((width as u64) << 32 | height as u64, Ordering::Relaxed);
+    }
+
+    /// Pauses the video while the watch view is hidden: the SFU stops sending it (no download,
+    /// no decode, no scaling); audio keeps playing. Resuming gets a keyframe within a moment.
+    /// `next_frame` simply waits while paused.
+    pub fn set_video_paused(&self, paused: bool) {
+        if self.shared.paused.swap(paused, Ordering::Relaxed) == paused {
+            return;
+        }
+        if paused {
+            self.shared.slot.lock().unwrap().take();
+        }
+        let Some(call) = self.call.upgrade() else { return };
+        if let Some(p) = call.room.remote_participants().get(&ParticipantIdentity(self.identity.clone())) {
+            for publication in p.track_publications().values().filter(|p| is_screen_video(p)) {
+                // No-op while not subscribed yet; `on_track` applies it then.
+                publication.set_enabled(!paused);
+            }
+        }
     }
 
     /// Playback volume, 1.0 = unchanged, 0.0 = muted.
