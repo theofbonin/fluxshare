@@ -898,12 +898,17 @@ impl State {
         // Windows: downscale on the GPU before the frame is read back.
         #[cfg(windows)]
         cap.set_max_size(width, height);
+        // Windows: boost priority before the capture threads start.
+        #[cfg(windows)]
+        capture::set_streaming_priority(true);
         let video = handle.clone();
         let started = cap.start(fps, move |f| {
             let format = if f.bgra { PixelFormat::Bgra } else { PixelFormat::Bgrx };
             video.push_video(&VideoFrame { width: f.width, height: f.height, stride: f.stride, data: f.data, format });
         });
         if let Err(e) = started {
+            #[cfg(windows)]
+            capture::set_streaming_priority(false);
             call.stop_share().await;
             return self.ui.send(Ev::Error(format!("Capture failed: {e:#}")));
         }
@@ -919,8 +924,6 @@ impl State {
         if let Some(gw) = &self.gw {
             gw.set_streaming(true);
         }
-        #[cfg(windows)]
-        capture::set_streaming_priority(true);
 
         let epoch = self.next_epoch();
         let (stop, stop_rx) = oneshot::channel::<()>();
@@ -930,8 +933,11 @@ impl State {
                 () = cap.ended() => { let _ = tx.send(Internal::CaptureEnded(epoch)); }
                 _ = stop_rx => {}
             }
-            drop(audio);
-            drop(cap);
+            // Stopping joins the capture threads: keep it off the async runtime.
+            tokio::task::spawn_blocking(move || {
+                drop(audio);
+                drop(cap);
+            });
         });
         let preview = self.preview.then(|| self.start_preview(&handle));
         self.share = Some(Share { epoch, _stop: stop, handle, preview });
