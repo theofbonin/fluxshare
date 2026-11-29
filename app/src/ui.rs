@@ -330,12 +330,23 @@ fn initials(name: &str) -> String {
     name.split_whitespace().filter_map(|w| w.chars().next()).take(2).flat_map(char::to_uppercase).collect()
 }
 
+#[cfg(windows)]
 pub fn open_url(url: &str) {
-    #[cfg(windows)]
-    let cmd = std::process::Command::new("explorer").arg(url).spawn();
-    #[cfg(not(windows))]
-    let cmd = std::process::Command::new("xdg-open").arg(url).spawn();
-    match cmd {
+    // ShellExecute hands the URL to the default browser. (`explorer <url>` opens File Explorer
+    // instead on some systems, e.g. when the URL has a query string.)
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, PCWSTR, w};
+    // SAFETY: all string arguments are valid NUL-terminated wide strings for the call's duration.
+    let r = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as isize <= 32 {
+        eprintln!("could not open browser (ShellExecute error {}); open {url} manually", r.0 as isize);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_url(url: &str) {
+    match std::process::Command::new("xdg-open").arg(url).spawn() {
         // Reap the child so it does not linger as a zombie.
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(e) => eprintln!("could not open browser: {e}; open {url} manually"),
