@@ -108,16 +108,102 @@ pub(crate) fn on_track_gone(shared: &Shared, track: &RemoteTrack) {
 async fn video_loop(shared: Weak<Shared>, track: RemoteVideoTrack) {
     // Default queue = 1 frame: stale frames are dropped inside the SDK.
     let mut stream = NativeVideoStream::new(track.rtc_track());
+    // FLUXSHARE_STATS=1: log receive/decode stats every 2 s (diagnosing lag).
+    let counts = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+    let _stats = std::env::var_os("FLUXSHARE_STATS")
+        .map(|_| AbortOnDrop(tokio::spawn(log_stats(track.clone(), counts.clone())).abort_handle()));
     while let Some(frame) = stream.next().await {
         let Some(shared) = shared.upgrade() else { break };
+        counts.0.fetch_add(1, Ordering::Relaxed);
         if shared.paused.load(Ordering::Relaxed) {
             continue; // frames still in flight, or black frames from the disabled track
         }
         let target = shared.target.load(Ordering::Relaxed);
         let max = ((target >> 32) as u32, target as u32);
         let Some(frame) = WatchFrame::new(frame.buffer, max) else { continue };
-        *shared.slot.lock().unwrap() = Some(frame); // replaces an unconsumed frame
+        if shared.slot.lock().unwrap().replace(frame).is_some() {
+            counts.1.fetch_add(1, Ordering::Relaxed); // replaced an unconsumed frame: UI too slow
+        }
         shared.notify.notify_one();
+    }
+}
+
+struct AbortOnDrop(AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Logs per-2s deltas: what arrives from the network, what gets decoded, what the UI takes.
+async fn log_stats(track: RemoteVideoTrack, counts: Arc<(AtomicU64, AtomicU64)>) {
+    use livekit::webrtc::stats::RtcStats;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    let start = std::time::Instant::now();
+    let mut prev: Option<(f64, u64, i64, u64, u32, u32, u32, u32, u32, f64, u64, u64)> = None;
+    loop {
+        tick.tick().await;
+        let Ok(stats) = track.get_stats().await else { continue };
+        let mut rtt = 0.0;
+        let mut avail_in = 0.0;
+        for s in &stats {
+            if let RtcStats::CandidatePair(c) = s
+                && c.candidate_pair.nominated
+            {
+                rtt = c.candidate_pair.current_round_trip_time * 1000.0;
+                avail_in = c.candidate_pair.available_incoming_bitrate / 1000.0;
+            }
+        }
+        let Some(r) = stats.iter().find_map(|s| match s {
+            RtcStats::InboundRtp(r) if r.stream.kind == "video" => Some(r),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let i = &r.inbound;
+        let now = (
+            start.elapsed().as_secs_f64(),
+            r.received.packets_received,
+            r.received.packets_lost,
+            i.frames_received,
+            i.frames_decoded,
+            i.frames_dropped,
+            i.freeze_count,
+            i.nack_count,
+            i.pli_count,
+            i.total_freeze_duration,
+            i.bytes_received,
+            counts.0.load(Ordering::Relaxed) * 1_000_000 + counts.1.load(Ordering::Relaxed),
+        );
+        if let Some(p) = prev {
+            let dt = (now.0 - p.0).max(0.001);
+            let (got, ovr) = (now.11 / 1_000_000 - p.11 / 1_000_000, now.11 % 1_000_000 - p.11 % 1_000_000);
+            tracing::warn!(
+                "stats: {}x{} {:.0}fps recv={:.0}fps dec={:.0}fps app={:.0}fps ui_skip={:.0}fps drop={} kbps={:.0} \
+                 pkts={} lost={} nack={} pli={} freezes={} freeze_s={:.2} jitter={:.0}ms jb={:.0}ms rtt={:.0}ms avail_in={:.0}kbps dec={}",
+                i.frame_width,
+                i.frame_height,
+                i.frames_per_second,
+                (now.3 - p.3) as f64 / dt,
+                (now.4 - p.4) as f64 / dt,
+                got as f64 / dt,
+                ovr as f64 / dt,
+                now.5 - p.5,
+                (now.10 - p.10) as f64 * 8.0 / dt / 1000.0,
+                now.1 - p.1,
+                now.2 - p.2,
+                now.7 - p.7,
+                now.8 - p.8,
+                now.6 - p.6,
+                now.9 - p.9,
+                r.received.jitter * 1000.0,
+                if i.jitter_buffer_emitted_count > 0 { i.jitter_buffer_delay / i.jitter_buffer_emitted_count as f64 * 1000.0 } else { 0.0 },
+                rtt,
+                avail_in,
+                i.decoder_implementation,
+            );
+        }
+        prev = Some(now);
     }
 }
 
