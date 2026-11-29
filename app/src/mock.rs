@@ -35,7 +35,7 @@ struct Guild {
 }
 
 fn member(id: &str, name: &str, live: bool) -> MemberInfo {
-    MemberInfo { id: id.into(), name: name.into(), live, me: false }
+    MemberInfo { id: id.into(), name: name.into(), live, me: false, viewers: Vec::new() }
 }
 
 fn world() -> Vec<Guild> {
@@ -179,7 +179,7 @@ impl State {
             UiCommand::Join { guild_id, channel_id } => {
                 self.join_task.take().inspect(JoinHandle::abort);
                 self.remove_me();
-                let me = MemberInfo { id: ME.into(), name: self.user.clone(), live: false, me: true };
+                let me = MemberInfo { id: ME.into(), name: self.user.clone(), live: false, me: true, viewers: Vec::new() };
                 let name = self.channel_mut(&channel_id).map(|c| {
                     c.members.push(me);
                     c.name.to_string()
@@ -278,16 +278,16 @@ impl State {
                     }
                 });
                 self.watches.push(MockWatch { id: user_id, task, size: size_tx });
+                self.send_channels();
             }
-            UiCommand::StopWatch => self.stop_watch(),
             UiCommand::Unwatch(id) => {
                 if let Some(i) = self.watches.iter().position(|w| w.id == id) {
                     let w = self.watches.remove(i);
                     w.task.abort();
                     self.ui.send(Ev::WatchEnded { user_id: w.id });
+                    self.send_channels();
                 }
             }
-            UiCommand::SetVolume(v) => debug_assert!((0.0..=1.0).contains(&v)),
             UiCommand::SetStreamVolume { id, volume } => {
                 debug_assert!((0.0..=1.0).contains(&volume));
                 self.volumes.insert(id, volume);
@@ -403,7 +403,24 @@ impl State {
         let channels = g
             .channels
             .iter()
-            .map(|c| ChannelInfo { id: c.id.into(), name: c.name.into(), members: c.members.clone() })
+            .map(|c| {
+                // Fake viewers: Bob watches every stream, and we show up on the ones we watch.
+                let members = c
+                    .members
+                    .iter()
+                    .map(|m| {
+                        let mut m = m.clone();
+                        if m.live {
+                            m.viewers.push("Bob".into());
+                            if self.watches.iter().any(|w| w.id == m.id) {
+                                m.viewers.push(self.user.clone());
+                            }
+                        }
+                        m
+                    })
+                    .collect();
+                ChannelInfo { id: c.id.into(), name: c.name.into(), members }
+            })
             .collect();
         self.ui.send(Ev::Channels { guild_id: g.id.into(), channels });
     }

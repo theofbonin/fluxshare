@@ -32,4 +32,33 @@ export component SelfPreview inherits Rectangle {
             font-size: 10px;
         }
     }
+    // Who is watching.
+    Rectangle {
+        x: 4px;
+        y: parent.height - self.height - 4px;
+        width: min(viewers.preferred-width + 8px, parent.width - 8px);
+        height: 16px;
+        border-radius: 3px;
+        background: #000000a0;
+        viewers := HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            spacing: 4px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("icons/eye.svg");
+                    width: 10px;
+                    height: 10px;
+                }
+            }
+            Text {
+                text: UiState.share-viewers != "" ? UiState.share-viewers : @tr("No viewers");
+                color: white;
+                font-size: 10px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
 }

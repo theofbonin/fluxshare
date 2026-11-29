@@ -113,15 +113,10 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
             }
         }
     });
-    on!(on_close_watch, (), |app, s| {
-        end_watch(&app);
-        Some(UiCommand::StopWatch)
-    });
     on!(on_stop_stream, (id), |app, s| {
         remove_stream(&app, &id);
         Some(UiCommand::Unwatch(id.to_string()))
     });
-    on!(on_volume_changed, (v), |app, s| Some(UiCommand::SetVolume(v / 100.0)));
     on!(on_stream_volume_changed, (id, v), |app, s| {
         let streams = s.get_streams();
         if let Some(i) = stream_index(&s, &id)
@@ -228,6 +223,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             refresh_guild_name(&s);
         }
         BackendEvent::Channels { guild_id, channels } => {
+            set_viewers(&s, &channels);
             // Unchanged lists are common (voice state refreshes): keep the rows instead of
             // rebuilding and repainting the whole panel.
             if s.get_selected_guild() != guild_id.as_str() || !same_channels(&s.get_channels(), &channels) {
@@ -278,6 +274,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
         BackendEvent::ShareStatus(status) => s.set_share_status(status.into()),
         BackendEvent::ShareStopped => {
             s.set_sharing(false);
+            s.set_share_viewers(SharedString::new());
             s.set_preview_frame(Image::default());
         }
         BackendEvent::WatchStarted { user_id, name, volume } => {
@@ -295,6 +292,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
                 name: name.into(),
                 frame: Image::default(),
                 info: SharedString::new(),
+                viewers: SharedString::new(),
                 volume: volume * 100.0,
             });
             s.set_settings_open(false);
@@ -379,6 +377,25 @@ fn mark_joining(s: &UiState) {
         if here && !has_me {
             let name = s.get_user_name();
             members.push(MemberItem { id: SharedString::new(), name, live: false, me: true, watched: false, connecting: true });
+        }
+    }
+}
+
+/// Who watches each watched stream and our own share. Members of other guilds keep their
+/// last value.
+fn set_viewers(s: &UiState, channels: &[ChannelInfo]) {
+    let streams = s.get_streams();
+    for m in channels.iter().flat_map(|c| &c.members) {
+        let names = SharedString::from(m.viewers.join(", "));
+        if m.me && m.live && s.get_share_viewers() != names {
+            s.set_share_viewers(names.clone());
+        }
+        if let Some(i) = stream_index(s, &m.id)
+            && let Some(mut row) = streams.row_data(i)
+            && row.viewers != names
+        {
+            row.viewers = names;
+            streams.set_row_data(i, row);
         }
     }
 }
@@ -547,7 +564,7 @@ mod tests {
         install(&app, tx);
         let pt = std::env::var("SCREENSHOT_LANG").is_ok_and(|l| l == "pt");
         crate::i18n::apply(if pt { 2 } else { 1 });
-        let m = |id: &str, name: &str, live, me| MemberInfo { id: id.into(), name: name.into(), live, me };
+        let m = |id: &str, name: &str, live, me| MemberInfo { id: id.into(), name: name.into(), live, me, viewers: vec!["Bob".into()] };
         let ch = |id: &str, name: &str, members| ChannelInfo { id: id.into(), name: name.into(), members };
         apply(&app, BackendEvent::LoggedIn { user_name: "theo".into() });
         apply(
@@ -560,22 +577,19 @@ mod tests {
                     .collect(),
             ),
         );
-        apply(
-            &app,
-            BackendEvent::Channels {
-                guild_id: "g0".into(),
-                channels: vec![
-                    ch("c1", "General", vec![m("u1", "Alice", true, false), m("u2", "Bob", false, false), m("me", "theo", true, true)]),
-                    ch("c2", "Gaming", vec![m("u3", "Carol", true, false)]),
-                    ch("c3", "AFK", vec![]),
-                ],
-            },
-        );
+        let channels = vec![
+            ch("c1", "General", vec![m("u1", "Alice", true, false), m("u2", "Bob", false, false), m("u6", "Frank", true, false), m("me", "theo", true, true)]),
+            ch("c2", "Gaming", vec![m("u3", "Carol", true, false)]),
+            ch("c3", "AFK", vec![]),
+        ];
+        let send_channels = || apply(&app, BackendEvent::Channels { guild_id: "g0".into(), channels: channels.clone() });
+        send_channels();
         apply(&app, BackendEvent::Joined { channel_id: "c1".into(), channel_name: "General".into() });
         apply(&app, BackendEvent::ShareStarted { status: "1920×1080 · 30 fps".into() });
         apply(&app, BackendEvent::WatchStarted { user_id: "u1".into(), name: "Alice".into(), volume: 1.0 });
+        send_channels();
         let frame = |t| {
-            let (fw, fh) = fit_16_9((w - 64 - 240, h - 44));
+            let (fw, fh) = fit_16_9((w - 64 - 240, h));
             let mut frame = SharedPixelBuffer::<Rgba8Pixel>::new(fw, fh);
             test_pattern(frame.make_mut_bytes(), fw, fh, t);
             frame
@@ -604,6 +618,7 @@ mod tests {
             apply(&app, BackendEvent::WatchStarted { user_id: id.into(), name: name.into(), volume: 0.6 });
             show_frame(&app, id, frame(t));
         }
+        send_channels();
         for id in ["u1", "u6", "u3"] {
             apply(&app, BackendEvent::WatchStats { user_id: id.into(), width: 1920, height: 1080, fps: 30 });
         }
@@ -614,6 +629,8 @@ mod tests {
         let at = slint::LogicalPosition::new(500.0, 150.0);
         window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: at });
         render(&format!("{target}/ui-overlay{sfx}.png"));
+        assert_eq!(app.global::<UiState>().get_share_viewers(), "Bob");
+        assert!(app.global::<UiState>().get_streams().iter().all(|t| t.viewers == "Bob"));
         // Clicking the volume slider must not change the focus; "Stop watching" removes that tile only.
         let click = |x: f32, y: f32| {
             use slint::platform::{PointerEventButton, WindowEvent};
@@ -625,10 +642,10 @@ mod tests {
         };
         let s = app.global::<UiState>();
         while cmds.try_recv().is_ok() {}
-        click(440.0, 420.0);
+        click(440.0, 456.0);
         assert_eq!(s.get_focused(), 1);
         assert!(matches!(cmds.try_recv(), Ok(UiCommand::SetStreamVolume { id, volume }) if id == "u6" && volume > 0.7));
-        click(905.0, 21.0);
+        click(938.0, 22.0);
         assert!(matches!(cmds.try_recv(), Ok(UiCommand::Unwatch(id)) if id == "u6"));
         assert_eq!(s.get_streams().row_count(), 2);
         assert_eq!(s.get_focused(), -1);

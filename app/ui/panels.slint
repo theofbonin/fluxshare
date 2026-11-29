@@ -219,6 +219,12 @@ component VoicePanel inherits Rectangle {
                 font-size: 12px;
                 overflow: elide;
             }
+            Text {
+                text: UiState.share-viewers != "" ? @tr("Watching: {}", UiState.share-viewers) : @tr("No viewers");
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
             CheckBox {
                 text: @tr("Preview");
                 checked <=> UiState.preview;

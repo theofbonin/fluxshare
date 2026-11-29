@@ -297,23 +297,24 @@ component SettingsView inherits Card {
 }
 
 // Small round button drawn over the video.
+// Round icon button on the video overlay.
 component OverlayButton inherits Rectangle {
-    in property <string> text;
+    in property <image> icon;
     in property <string> label;                    // accessible name
     callback clicked();
-    height: 26px;
-    width: max(26px, txt.preferred-width + 16px);
-    border-radius: 13px;
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
     border-width: 1px;
     border-color: #ffffff40;
     background: tb.has-hover ? #ffffff40 : #000000a0;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    txt := Text {
-        text: root.text;
-        color: white;
-        font-size: 12px;
+    Image {
+        source: root.icon;
+        width: 16px;
+        height: 16px;
     }
     tb := TouchArea {
         mouse-cursor: pointer;
@@ -321,8 +322,8 @@ component OverlayButton inherits Rectangle {
     }
 }
 
-// One watched stream. Hovering shows who it is, the source size/rate, its volume and a stop
-// button; they hide again after ~2 s without mouse movement.
+// One watched stream. Hovering shows who it is, the source size/rate, who watches it, its
+// volume, fullscreen and stop buttons; they hide again after ~2 s without mouse movement.
 component StreamTile inherits Rectangle {
     in property <StreamItem> stream;
     in property <bool> clickable;
@@ -366,7 +367,7 @@ component StreamTile inherits Rectangle {
         if ta.has-hover && !root.idle: Rectangle {
             Rectangle {
                 y: 0;
-                height: 56px;
+                height: 72px;
                 background: @linear-gradient(180deg, #000000c0 0%, #00000000 100%);
                 HorizontalLayout {
                     padding: 8px;
@@ -387,11 +388,36 @@ component StreamTile inherits Rectangle {
                             font-size: 11px;
                             overflow: elide;
                         }
+                        if root.stream.viewers != "": HorizontalLayout {
+                            spacing: 4px;
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    source: @image-url("icons/eye.svg");
+                                    width: 12px;
+                                    height: 12px;
+                                }
+                            }
+                            Text {
+                                text: root.stream.viewers;
+                                color: #ffffffd0;
+                                font-size: 11px;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
                     }
-                    VerticalLayout {
+                    HorizontalLayout {
                         alignment: start;
+                        spacing: 6px;
+                        height: 28px;
                         OverlayButton {
-                            text: root.width >= 300px ? @tr("Stop watching") : "×";
+                            icon: UiState.fullscreen ? @image-url("icons/fullscreen-exit.svg") : @image-url("icons/fullscreen.svg");
+                            label: UiState.fullscreen ? @tr("Exit fullscreen") : @tr("Fullscreen");
+                            clicked => { UiState.toggle-fullscreen(); }
+                        }
+                        OverlayButton {
+                            icon: @image-url("icons/close.svg");
                             label: @tr("Stop watching");
                             clicked => { UiState.stop-stream(root.stream.id); }
                         }
@@ -472,48 +498,6 @@ component VideoView inherits VerticalLayout {
             stream: s;
             clickable: area.n > 1;
             clicked => { UiState.focused = big && area.focus-mode ? -1 : i; }
-        }
-    }
-    Rectangle {
-        height: 44px;
-        background: Theme.panel;
-        HorizontalLayout {
-            padding: 6px;
-            padding-left: 12px;
-            spacing: 8px;
-            Text {
-                text: area.n == 1 ? UiState.streams[0].name : area.focus-mode ? UiState.streams[UiState.focused].name : @tr("{} streams", area.n);
-                color: Theme.text;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-            if area.focus-mode: Button {
-                text: @tr("Show all");
-                clicked => { UiState.focused = -1; }
-            }
-            if root.width >= 400px: Text {
-                text: @tr("Volume");
-                color: Theme.muted;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-            Slider {
-                accessible-label: @tr("Volume");
-                width: 84px;
-                minimum: 0;
-                maximum: 100;
-                value <=> UiState.volume;
-                changed(v) => { UiState.volume-changed(v); }
-            }
-            Button {
-                text: UiState.fullscreen ? @tr("Exit fullscreen") : @tr("Fullscreen");
-                clicked => { UiState.toggle-fullscreen(); }
-            }
-            Button {
-                text: @tr("Close");
-                clicked => { UiState.close-watch(); }
-            }
         }
     }
 }
@@ -643,6 +627,7 @@ export component MainArea inherits Rectangle {
     }
     if UiState.sharing && UiState.preview && (view == 0 || view == 3): SelfPreview {
         x: parent.width - self.width - 12px;
-        y: 12px;
+        // Bottom while watching: the stream overlay has its buttons at the top right.
+        y: view == 3 ? parent.height - self.height - 12px : 12px;
     }
 }

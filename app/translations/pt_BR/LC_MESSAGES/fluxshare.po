@@ -225,11 +225,11 @@ msgstr "Parar de assistir"
 msgid "Volume of {}"
 msgstr "Volume de {}"
 
-msgid "{} streams"
-msgstr "{} transmissões"
+msgid "Watching: {}"
+msgstr "Assistindo: {}"
 
-msgid "Show all"
-msgstr "Mostrar todas"
+msgid "No viewers"
+msgstr "Ninguém assistindo"
 
 msgid "Connecting…"
 msgstr "Conectando…"

@@ -102,7 +102,7 @@ struct Watching {
     user_id: String,
     stream_key: String,
     size: watch::Sender<(u32, u32)>,
-    /// This stream's own volume; the playback volume is `master * stream_volume`.
+    /// This stream's own volume.
     stream_volume: f32,
     /// Playback volume.
     volume: watch::Sender<f32>,
@@ -140,8 +140,6 @@ struct State {
     watching: Vec<Watching>,
     /// Last tile size reported: the first target size of a new stream.
     view_size: (u32, u32),
-    /// Master volume.
-    volume: f32,
     /// The watch view is visible (applies to every stream).
     watch_visible: bool,
     /// Stream volumes changed but not saved yet (user id -> volume); a save is scheduled.
@@ -184,7 +182,6 @@ impl Backend for RealBackend {
             share: None,
             watching: Vec::new(),
             view_size: (0, 0),
-            volume: 1.0,
             watch_visible: true,
             unsaved_volumes: HashMap::new(),
             preview: preview_enabled(),
@@ -330,18 +327,11 @@ impl State {
             }
             UiCommand::StopShare => self.stop_share().await,
             UiCommand::Watch(identity) => self.watch(identity).await,
-            UiCommand::StopWatch => self.stop_watch(),
             UiCommand::Unwatch(identity) => self.unwatch(&identity),
-            UiCommand::SetVolume(v) => {
-                self.volume = v;
-                for w in &self.watching {
-                    w.volume.send_replace(v * w.stream_volume);
-                }
-            }
             UiCommand::SetStreamVolume { id, volume } => {
                 let Some(w) = self.watching.iter_mut().find(|w| w.identity == id) else { return };
                 w.stream_volume = volume;
-                w.volume.send_replace(self.volume * volume);
+                w.volume.send_replace(volume);
                 // Debounced: a slider drag sends many values.
                 let schedule = self.unsaved_volumes.is_empty();
                 self.unsaved_volumes.insert(w.user_id.clone(), volume);
@@ -1098,10 +1088,10 @@ impl State {
         };
         let stream_volume = self.unsaved_volumes.get(&user_id).copied().or_else(|| stream_volume(&user_id)).unwrap_or(1.0);
         handle.set_target_size(self.view_size.0, self.view_size.1);
-        handle.set_volume(self.volume * stream_volume);
+        handle.set_volume(stream_volume);
         handle.set_video_paused(!self.watch_visible);
         let (size, mut size_rx) = watch::channel(self.view_size);
-        let (volume, mut vol_rx) = watch::channel(self.volume * stream_volume);
+        let (volume, mut vol_rx) = watch::channel(stream_volume);
         let (visible, mut vis_rx) = watch::channel(self.watch_visible);
         let epoch = self.next_epoch();
         let tx = self.tx.clone();
@@ -1219,12 +1209,25 @@ impl State {
                         name: m.display_name.clone(),
                         live: m.self_stream,
                         me: Some(m.user_id.as_str()) == me && Some(m.connection_id.as_str()) == my_conn,
+                        viewers: viewers(&c.members, m),
                     })
                     .collect(),
             })
             .collect();
         self.ui.send(Ev::Channels { guild_id: g.id.clone(), channels });
     }
+}
+
+/// Names of the members watching `m`'s stream (each person once).
+fn viewers(members: &[fluxer_api::VoiceMember], m: &fluxer_api::VoiceMember) -> Vec<String> {
+    let Some(key) = &m.stream_key else { return Vec::new() };
+    let mut names: Vec<String> = Vec::new();
+    for v in members.iter().filter(|v| v.user_id != m.user_id && v.viewer_stream_keys.contains(key)) {
+        if !names.contains(&v.display_name) {
+            names.push(v.display_name.clone());
+        }
+    }
+    names
 }
 
 /// Audio apps from `list`, without FluxShare itself.

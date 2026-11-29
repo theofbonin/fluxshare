@@ -103,13 +103,9 @@ pub enum UiCommand {
     StopShare,
     /// Adds a stream to the ones watched (no-op if already watched).
     Watch(String),
-    /// Stops watching every stream.
-    StopWatch,
     /// Stops watching one stream.
     Unwatch(String),
-    /// Master volume of all streams, 0.0 ..= 1.0.
-    SetVolume(f32),
-    /// Volume of one stream (multiplied by the master volume), 0.0 ..= 1.0; remembered per user.
+    /// Volume of one stream, 0.0 ..= 1.0; remembered per user.
     SetStreamVolume { id: String, volume: f32 },
     /// Physical pixel size of a stream's tile; scale its decoded frames to fit inside it.
     TileSize { id: String, width: u32, height: u32 },
@@ -151,6 +147,8 @@ pub struct MemberInfo {
     pub name: String,
     pub live: bool,
     pub me: bool,
+    /// Names of the members watching this member's stream.
+    pub viewers: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

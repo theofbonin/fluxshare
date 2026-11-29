@@ -1,8 +1,9 @@
 export struct GuildItem { id: string, name: string, initials: string }
 // connecting = our own row while joining that channel (shown greyed out).
 export struct MemberItem { id: string, name: string, live: bool, me: bool, watched: bool, connecting: bool }
-// A watched stream: info = "1920×1080 · 30 fps" (source size and rate), volume 0..100.
-export struct StreamItem { id: string, name: string, frame: image, info: string, volume: float }
+// A watched stream: info = "1920×1080 · 30 fps" (source size and rate), viewers = "Bob, Carol"
+// (who watches it), volume 0..100.
+export struct StreamItem { id: string, name: string, frame: image, info: string, viewers: string, volume: float }
 export struct ChannelItem { id: string, name: string, members: [MemberItem] }
 export struct AudioAppItem { pid: int, name: string }
 export struct SourceItem { id: string, title: string }
@@ -44,11 +45,11 @@ export global UiState {
     in-out property <[SourceItem]> sources;
     in-out property <bool> preview;                // self-preview of our share (saved setting)
     in-out property <image> preview-frame;
+    in-out property <string> share-viewers;        // who watches our share: "Bob, Carol", "" = nobody
 
     // watching
     in-out property <[StreamItem]> streams;       // watched streams (tiles), empty = none
     in-out property <int> focused: -1;            // index of the large tile, -1 = grid
-    in-out property <float> volume: 100;          // master volume
     in-out property <bool> fullscreen;
 
     // settings
@@ -83,9 +84,7 @@ export global UiState {
     callback cancel-source-pick();
     callback stop-share();
     callback watch(string);
-    callback close-watch();                        // stop watching all streams
     callback stop-stream(string);                  // stop watching one stream (StreamItem.id)
-    callback volume-changed(float);
     callback stream-volume-changed(string, float); // StreamItem.id, 0..100
     callback toggle-fullscreen();
     callback tile-resized(string, float, float);   // StreamItem.id, physical pixels
