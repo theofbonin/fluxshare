@@ -300,6 +300,21 @@ impl WatchHandle {
     pub fn audio_level(&self) -> f32 {
         f32::from_bits(self.shared.peak.load(Ordering::Relaxed))
     }
+
+    /// Name of the video decoder in use (from the WebRTC stats, e.g. "libvpx" or
+    /// "FluxShare NVDEC"), once the video is subscribed and decoding.
+    pub async fn video_decoder(&self) -> Option<String> {
+        let call = self.call.upgrade()?;
+        let p = call.room.remote_participants().get(&ParticipantIdentity(self.identity.clone()))?.clone();
+        let track = p.track_publications().values().filter(|p| is_screen_video(p)).find_map(|p| p.track())?;
+        let RemoteTrack::Video(track) = track else { return None };
+        track.get_stats().await.ok()?.into_iter().find_map(|s| match s {
+            livekit::webrtc::stats::RtcStats::InboundRtp(s) if !s.inbound.decoder_implementation.is_empty() => {
+                Some(s.inbound.decoder_implementation)
+            }
+            _ => None,
+        })
+    }
 }
 
 impl Drop for WatchHandle {

@@ -40,9 +40,17 @@ pub fn init_pipewire() {
 
 /// glibc malloc tuning, measured in docs/reviews/perf-media.md #4: at most 2 arenas, and a
 /// fixed 256 KiB mmap threshold so big buffers (encoder state, frames) go back to the OS when
-/// freed. Viewer peak RSS 47 → 43 MB, no visible CPU cost. Call first thing in `main`, before
-/// any thread starts. No-op on other platforms/libcs.
+/// freed. Viewer peak RSS 47 → 43 MB, no visible CPU cost. Also gives CUDA (NVENC/NVDEC) one
+/// hardware work queue and small launch queues: a CUDA context then costs ~60 MB instead of
+/// ~145 MB VmRSS (docs/gpu-decoding.md). Call first thing in `main`, before any thread starts.
+/// The malloc part is a no-op on other platforms/libcs.
 pub fn tune_allocator() {
+    for (key, value) in [("CUDA_DEVICE_MAX_CONNECTIONS", "1"), ("CUDA_SCALE_LAUNCH_QUEUES", "0.25x")] {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: documented to run before any other thread exists.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
@@ -55,6 +63,42 @@ pub fn tune_allocator() {
         if !ok {
             tracing::warn!("mallopt failed");
         }
+    }
+}
+
+/// Whether the "Hardware video decoding" setting can do anything here: an NVIDIA driver on
+/// Linux (NVDEC), any Windows (Media Foundation/DXVA). Nothing is loaded to find out.
+pub fn hw_decode_available() -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        // SAFETY: no arguments, returns a compile-time constant.
+        let compiled = unsafe { hwdec::fluxshare_hwdec_compiled() };
+        compiled && (cfg!(windows) || std::path::Path::new("/proc/driver/nvidia/version").exists())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    false
+}
+
+/// "Hardware video decoding": streams watched from now on are decoded on the GPU (Linux:
+/// H.264 and VP8 on NVDEC; Windows: H.264 via Media Foundation), each falling back to software
+/// decoding by itself if that fails. The GPU driver is loaded only while such a stream is
+/// watched (memory cost: docs/gpu-decoding.md). Watches already running keep their decoder.
+pub fn set_hw_decode(on: bool) {
+    #[cfg(any(target_os = "linux", windows))]
+    // SAFETY: stores an atomic flag in our C++ patch.
+    unsafe {
+        hwdec::fluxshare_hwdec_set(on && hw_decode_available())
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = on;
+}
+
+#[cfg(any(target_os = "linux", windows))]
+mod hwdec {
+    // Our webrtc-sys patch (vendor/webrtc-sys/src/video_decoder_factory.cpp).
+    unsafe extern "C" {
+        pub(super) fn fluxshare_hwdec_compiled() -> bool;
+        pub(super) fn fluxshare_hwdec_set(on: bool);
     }
 }
 

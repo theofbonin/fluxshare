@@ -15,17 +15,34 @@ Spec: `docs/protocol-voice-screenshare.md`.
   script whenever `CXX` changes). Best set it once in `.cargo/config.toml`:
   `[env] CXX = { value = "tools/clang/bin/clang++", relative = true }`.
 - **NVENC (Linux): compiled in, but lazy.** `vendor/webrtc-sys` (`[patch.crates-io]`) is
-  webrtc-sys 0.3.55 with three changes, each marked `FluxShare`:
+  webrtc-sys 0.3.55 with these changes, each marked `FluxShare`:
   1. `build.rs` also finds `cuda.h` in `~/.local/cuda` (headers only; `CUDA_HOME` still wins).
      Without `cuda.h` the build simply has no NVENC (`nvenc_available()` = false).
   2. `video_encoder_factory.cpp`: the NVENC factory is a lazy proxy. Nothing touches CUDA
      until a share asks for `Encoder::Nvenc` (`fluxshare_nvenc_probe/enable`, called from
      `share.rs`); each NVENC encoder owns its own factory, so the CUDA context lives exactly
      as long as the encoder. NVENC uses NVENC-chosen H.264 levels (SDP's 3.1 rejected 1080p60).
-  3. `video_decoder_factory.cpp`: NVDEC only with `LK_ENABLE_NVDEC` (it kept a CUDA context,
-     +150 MB, in every process).
-  Result: viewers/idle pay nothing; an NVENC share costs ~+170 MB RSS while it runs, and
-  ~+15-25 MB stays after it ends (CUDA driver state from `cuInit`, cannot be undone).
+  3. `video_decoder_factory.cpp`: upstream's NVDEC factory only with `LK_ENABLE_NVDEC` (it kept a
+     CUDA context, +150 MB, in every process). Hardware decoding is our own lazy decoder instead
+     (next section).
+  4. `cuda_context.cpp`: `CU_CTX_SCHED_BLOCKING_SYNC` (waiting on the GPU no longer spins).
+  `media::tune_allocator()` also sets `CUDA_DEVICE_MAX_CONNECTIONS=1` and
+  `CUDA_SCALE_LAUNCH_QUEUES=0.25x`, which shrink every CUDA context by ~85 MB VmRSS.
+  Result: viewers/idle pay nothing; an NVENC share costs ~+110 MB VmRSS while it runs (1080p60
+  publisher peak 257 → 179 MB with the tuned environment), and ~+25-30 MB stays after it ends
+  (CUDA driver state from `cuInit`, cannot be undone).
+
+## Hardware video decoding (opt-in)
+
+`media::set_hw_decode(true)` (app setting "Hardware video decoding", off by default):
+H.264/VP8 streams watched from then on are decoded on NVDEC (Linux,
+`vendor/webrtc-sys/src/nvidia/fluxshare_nvdec.cpp`), or H.264 via Media Foundation + D3D11/DXVA
+(Windows, `src/windows/fluxshare_mf_decoder.cpp`, so far tested only under Wine). Each decoder
+sits in libwebrtc's software-fallback wrapper, so any failure switches to libvpx/FFmpeg. The GPU
+is touched only while such a watch runs. Linux cost: ~+60 MB PSS / ~+110 MB VmRSS while
+watching, ~+29 MB VmRSS left after the first one. Saves 55-75 % of the decode thread's CPU.
+`media::hw_decode_available()`, `WatchHandle::video_decoder()`. Measurements and options
+(VA-API, Vulkan, CUDA tuning): `docs/gpu-decoding.md`.
 
 ## PipeWire symbol clash (app must call `media::init_pipewire()`)
 
@@ -114,6 +131,7 @@ cargo run -p media --example loopback -- --pause    # set_video_paused: no frame
 cargo run -p media --example loopback -- --nv12     # NV12 input
 cargo run -p media --example loopback -- --src 2560x1440 --out 1920x1080 --fps 60
 cargo run -p media --example loopback -- --encoder h264     # or nvenc / auto; pub prints the encoder used
+cargo run -p media --example loopback -- --encoder h264 --hwdec  # sub decodes on the GPU; prints the decoder used
 cargo run -p media --example loopback -- --encoder nvenc --src 4608x2592 --out 4608x2592 --fps 15 --secs 16
 #   NVENC rejects > 4096 px: the share must fall back to VP8 (~7 s) and the sub must pass
 ```

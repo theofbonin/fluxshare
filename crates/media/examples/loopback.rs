@@ -4,7 +4,7 @@
 //! checks frame size, colours and audio level.
 //!
 //!   cargo run -p media --example loopback -- [both|pub|sub] [--wrong-key] [--disable-e2ee] [--preview] [--secs N] [--url ws://..]
-//!       [--src WxH] [--out WxH] [--fps N] [--encoder vp8|h264|nvenc|auto]
+//!       [--src WxH] [--out WxH] [--fps N] [--encoder vp8|h264|nvenc|auto] [--hwdec]
 //!
 //! --preview: "pub" also runs the self-preview (15 fps, 320x180, converted to RGBA).
 //! --nv12: "pub" pushes the test pattern as NV12 instead of BGRx.
@@ -15,6 +15,8 @@
 //! --encoder: "pub" asks for that encoder and prints the one really used (auto: VP8 up to 720p,
 //! NVENC above if available). If a non-VP8 encoder produces nothing (e.g. NVENC at 4608x2592,
 //! over its 4096 limit), the share is republished in VP8 after ~6 s.
+//! --hwdec: "sub" turns on hardware video decoding (`media::set_hw_decode`); it prints the
+//! decoder in use either way.
 //!
 //! Exit code 0 = expectations met. With --wrong-key nothing decodable may arrive, unless
 //! --disable-e2ee is also given (both sides then call `set_e2ee(false)` and send plaintext).
@@ -43,6 +45,7 @@ struct Args {
     out: (u32, u32),
     fps: u32,
     encoder: Encoder,
+    hwdec: bool,
 }
 
 fn size(s: Option<String>) -> Option<(u32, u32)> {
@@ -52,12 +55,13 @@ fn size(s: Option<String>) -> Option<(u32, u32)> {
 }
 
 fn args() -> Args {
-    let mut a = Args { role: "both".into(), wrong_key: false, disable_e2ee: false, preview: false, pause: false, nv12: false, secs: 10, url: "ws://127.0.0.1:7880/".into(), src: (1920, 1080), out: (1280, 720), fps: 30, encoder: Encoder::Vp8 };
+    let mut a = Args { role: "both".into(), wrong_key: false, disable_e2ee: false, preview: false, pause: false, nv12: false, secs: 10, url: "ws://127.0.0.1:7880/".into(), src: (1920, 1080), out: (1280, 720), fps: 30, encoder: Encoder::Vp8, hwdec: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--wrong-key" => a.wrong_key = true,
             "--disable-e2ee" => a.disable_e2ee = true,
+            "--hwdec" => a.hwdec = true,
             "--preview" => a.preview = true,
             "--pause" => a.pause = true,
             "--nv12" => a.nv12 = true,
@@ -222,7 +226,8 @@ fn bgrx_to_nv12(src: &[u8], w: u32, h: u32, dst: &mut [u8]) {
 }
 
 async fn subscriber(a: Args) -> Result<()> {
-    let Args { url, secs, wrong_key, disable_e2ee, pause, .. } = a;
+    let Args { url, secs, wrong_key, disable_e2ee, pause, hwdec, .. } = a;
+    media::set_hw_decode(hwdec);
     let key = if wrong_key { "this-is-not-the-key" } else { KEY };
     let (call, mut events) = Call::connect(&url, &token("sub"), Some(key.into())).await?;
     if disable_e2ee {
@@ -312,6 +317,7 @@ async fn subscriber(a: Args) -> Result<()> {
         }
     }
     let fps = first.map(|t| frames as f64 / t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    println!("sub: video decoder {:?}", watch.video_decoder().await);
     println!(
         "sub: {frames} frames ({fps:.1} fps), {good} with correct colours, {bad_size} wrong size, \
          bar moved {moves}x, audio peak {max_level:.2} (>0.1 in {levels} frames), peak VmRSS {} MB",
@@ -336,6 +342,8 @@ async fn subscriber(a: Args) -> Result<()> {
         }
     }
     drop(watch);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    println!("sub: VmRSS 3 s after the watch ended {} MB", rss_kb() / 1024);
     call.leave().await;
     if wrong_key && !disable_e2ee {
         if good > 0 || max_level > 0.05 {
