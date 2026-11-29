@@ -234,7 +234,7 @@ component SettingsView inherits Card {
             }
             if UiState.nvenc-available: ChoiceRow {
                 title: @tr("H.264 on the NVIDIA GPU");
-                note: @tr("Lowest CPU use. Takes about 170 MB more memory while sharing.");
+                note: @tr("Lowest CPU use. Takes about 100 MB more memory while sharing.");
                 selected: UiState.encoder == 2;
                 clicked => {
                     UiState.encoder = 2;

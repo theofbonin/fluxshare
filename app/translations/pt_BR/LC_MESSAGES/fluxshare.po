@@ -126,8 +126,8 @@ msgstr "Cerca de um terço menos CPU e memória que o VP8. Volta para o VP8 se a
 msgid "H.264 on the NVIDIA GPU"
 msgstr "H.264 na GPU NVIDIA"
 
-msgid "Lowest CPU use. Takes about 170 MB more memory while sharing."
-msgstr "Menor uso de CPU. Usa cerca de 170 MB a mais de memória durante a transmissão."
+msgid "Lowest CPU use. Takes about 100 MB more memory while sharing."
+msgstr "Menor uso de CPU. Usa cerca de 100 MB a mais de memória durante a transmissão."
 
 msgid "Choose window audio manually"
 msgstr "Escolher o áudio da janela manualmente"
