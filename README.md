@@ -9,7 +9,7 @@ GPU on Linux), manual window-audio picker, and an optional preview of your own s
 
 ## Install
 
-Download from [Releases](https://github.com/theofbonin/fluxshare/releases/latest):
+Download from [Releases](https://github.com/theofbonin/fluxshare/releases):
 
 | System | File | Install |
 |---|---|---|
