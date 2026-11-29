@@ -38,6 +38,26 @@ pub fn init_pipewire() {
     }
 }
 
+/// glibc malloc tuning, measured in docs/reviews/perf-media.md #4: at most 2 arenas, and a
+/// fixed 256 KiB mmap threshold so big buffers (encoder state, frames) go back to the OS when
+/// freed. Viewer peak RSS 47 → 43 MB, no visible CPU cost. Call first thing in `main`, before
+/// any thread starts. No-op on other platforms/libcs.
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        // SAFETY: plain glibc call with valid parameters; returns 0 on error (logged only).
+        let ok = unsafe { mallopt(M_ARENA_MAX, 2) != 0 && mallopt(M_MMAP_THRESHOLD, 256 << 10) != 0 };
+        if !ok {
+            tracing::warn!("mallopt failed");
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallEvent {
     /// A remote participant published a screen share.

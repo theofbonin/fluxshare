@@ -9,6 +9,7 @@ mod ui;
 use slint::ComponentHandle;
 
 fn main() -> anyhow::Result<()> {
+    media::tune_allocator(); // before any thread or big allocation
     // Before anything touches PipeWire: libwebrtc's weak pw_* stubs shadow libpipewire until loaded.
     media::init_pipewire();
     let level = if std::env::var_os("FLUXSHARE_DEBUG").is_some() { tracing::Level::DEBUG } else { tracing::Level::WARN };
