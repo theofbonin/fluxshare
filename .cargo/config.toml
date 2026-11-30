@@ -7,6 +7,9 @@ CXX = { value = "tools/clang/bin/clang++", relative = true }
 # Windows: webrtc-sys builds with MSVC; the target-specific variable wins over CXX above.
 # (cargo-xwin sets its own value, which takes precedence over this file.)
 CXX_x86_64_pc_windows_msvc = "cl.exe"
+# macOS uses the compiler from the selected Xcode toolchain.
+CXX_aarch64_apple_darwin = "clang++"
+CXX_x86_64_apple_darwin = "clang++"
 
 # LiveKit's prebuilt libwebrtc for Windows uses the static CRT (/MT); everything must match.
 [target.x86_64-pc-windows-msvc]

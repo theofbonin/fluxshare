@@ -52,3 +52,7 @@ windows = { version = "0.62.2", features = [
 [dev-dependencies]
 tokio.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = "12.0.0"
+tokio.workspace = true

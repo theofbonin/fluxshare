@@ -1,5 +1,5 @@
 //! Local playback for remote screen-share audio and notification sounds.
-//! Linux uses PipeWire and Windows uses WASAPI shared mode.
+//! Linux uses PipeWire, Windows uses WASAPI, and macOS uses Audio Queue Services.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
@@ -74,13 +74,18 @@ pub(crate) use linux::Player;
 #[cfg(windows)]
 pub(crate) use win::Player;
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::Player;
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 pub(crate) struct Player;
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 impl Player {
     pub(crate) fn new(_volume: Arc<AtomicU32>) -> Result<Self> {
-        anyhow::bail!("audio playback is only implemented on Linux and Windows")
+        anyhow::bail!("audio playback is unavailable on this platform")
     }
     pub(crate) fn push(&self, _pcm: &[i16]) {}
 }

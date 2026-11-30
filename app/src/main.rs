@@ -21,11 +21,13 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let demo = has("--mock-demo");
+    let mock = has("--mock") || demo;
 
     let app = ui::AppWindow::new()?;
     let language = real::language_setting();
     i18n::apply(language); // after the window exists (slint), before any text is shown
     app.global::<ui::UiState>().set_language(language);
+    app.global::<ui::UiState>().set_can_pick_share_audio(mock || !cfg!(target_os = "macos"));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     ui::install(&app, tx.clone());
     app.global::<ui::UiState>().set_manual_window_audio(real::manual_window_audio());
@@ -36,7 +38,6 @@ fn main() -> anyhow::Result<()> {
     media::set_hw_decode(real::hw_decode_setting());
     app.global::<ui::UiState>().set_encoder(backend::encoder_index(real::encoder_setting()));
     // Saved session: show "Connecting…" instead of the login form until the gateway is ready.
-    let mock = has("--mock") || demo;
     app.global::<ui::UiState>().set_connecting(!mock && fluxer_api::load_token().is_some());
     let sink = backend::UiSink::new(app.as_weak());
 
@@ -44,7 +45,7 @@ fn main() -> anyhow::Result<()> {
         backend::spawn(mock::MockBackend::new(demo), rx, tx.clone(), sink)?.0
     } else {
         let (done, rt) = backend::spawn(real::RealBackend, rx, tx.clone(), sink)?;
-        update::start(&app, &rt, tx.clone(), update::enabled(&args));
+        update::start(&app, &rt, tx.clone(), cfg!(any(target_os = "linux", windows)) && update::enabled(&args));
         done
     };
 

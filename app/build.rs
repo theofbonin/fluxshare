@@ -7,6 +7,11 @@ fn main() {
     if var("CARGO_CFG_TARGET_OS") == "linux" && var("CARGO_CFG_TARGET_ENV") == "gnu" {
         println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
     }
+    if var("CARGO_CFG_TARGET_OS") == "macos" {
+        // The ScreenCaptureKit bridge uses @rpath Swift libraries in the system dyld cache.
+        // Add the system path to both the test executable and the distributed binary.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    }
     // @tr() text is translated from translations/<lang>/LC_MESSAGES/fluxshare.po, compiled into
     // the binary. No default context, so one .po entry serves every use of the same text.
     let config = slint_build::CompilerConfiguration::new()

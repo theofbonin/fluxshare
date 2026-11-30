@@ -95,10 +95,10 @@ pub enum UiCommand {
     /// Audio question dismissed: abort the window share.
     CancelShareWindow,
     /// Windows: a source from [`BackendEvent::Sources`] was chosen (its id).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     PickSource(String),
     /// Windows: the source picker was dismissed.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     CancelSourcePick,
     StopShare,
     /// Adds a stream to the ones watched (no-op if already watched).
@@ -165,7 +165,7 @@ pub struct AudioAppInfo {
 }
 
 /// A screen or window offered by our own picker (Windows; Linux uses the portal's).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
     pub id: String,
@@ -188,7 +188,7 @@ pub enum BackendEvent {
     JoinRejected(String),
     AudioApps(Vec<AudioAppInfo>),
     /// Windows: show our source picker.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Sources { title: String, sources: Vec<SourceInfo> },
     ShareStarted { status: String },
     /// New status line for the running share (e.g. the encoder changed).

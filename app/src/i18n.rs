@@ -78,6 +78,7 @@ fn pt(en: &str) -> Option<&'static str> {
         "Invalid code." => "Código inválido.",
         "Invalid email or password." => "E-mail ou senha inválidos.",
         // voice / sharing / watching
+        "Screen sharing is unavailable on this platform." => "O compartilhamento de tela está indisponível nesta plataforma.",
         "Voice is unavailable." => "A conexão de voz está indisponível.",
         "Enter six hex digits per color, e.g. #263956." => "Insira seis dígitos hexadecimais por cor, como #263956.",
         "Theme applied, but it could not be saved." => "O tema foi aplicado, mas não pôde ser salvo.",

@@ -79,6 +79,26 @@ FLUXSHARE_DEBUG=1 target/release/fluxshare   # debug logs on stderr
 
 Login token and portal restore tokens live in `~/.config/fluxshare/` (Windows: `%APPDATA%\fluxshare\`).
 
+## macOS
+
+The experimental macOS build supports watching streams with audio and sharing a
+display or individual window. Outgoing macOS shares contain video only.
+
+On an Apple Silicon or Intel Mac, install stable Rust and Xcode 26.3 with the macOS 26 SDK, then build and run from the repository:
+
+```sh
+cargo build --locked --release -p fluxshare
+./target/release/fluxshare
+```
+
+When sharing for the first time, grant Screen & System Audio Recording permission
+in System Settings if macOS prompts for it. Then select the display or window
+from the FluxShare picker.
+
+The **macOS** GitHub Actions workflow builds both architectures and uploads separate
+tarballs. Extract the matching tarball and run `./fluxshare` from the extracted
+directory.
+
 ## Windows
 
 Windows 10 2004 (build 19041) or newer; Windows 11 recommended (no yellow capture border).
