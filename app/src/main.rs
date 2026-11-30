@@ -72,3 +72,28 @@ fn main() -> anyhow::Result<()> {
     update::relaunch_if_requested();
     Ok(())
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn webrtc_nsstring_category_is_linked() {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn class_getClassMethod(class: *const c_void, selector: *const c_void) -> *const c_void;
+    }
+
+    // SAFETY: the names are C strings. The Objective-C runtime owns the class,
+    // selector, and method pointers, which are used only to check registration.
+    unsafe {
+        let class = objc_getClass(c"NSString".as_ptr());
+        assert!(!class.is_null(), "NSString is unavailable");
+        let selector = sel_registerName(c"stringForStdString:".as_ptr());
+        assert!(
+            !class_getClassMethod(class, selector).is_null(),
+            "WebRTC's NSString category was omitted from the executable"
+        );
+    }
+}
