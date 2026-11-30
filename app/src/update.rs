@@ -103,12 +103,12 @@ fn current_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// None: no self-update (Flatpak).
+/// None: no self-update (Flatpak, macOS: there is no macOS update path yet).
 async fn kind() -> Option<Kind> {
     if cfg!(windows) {
         return Some(Kind::Windows);
     }
-    if std::env::var_os("FLATPAK_ID").is_some() {
+    if cfg!(target_os = "macos") || std::env::var_os("FLATPAK_ID").is_some() {
         return None;
     }
     let deb = std::env::current_exe().is_ok_and(|e| e == Path::new("/usr/bin/fluxshare"))
