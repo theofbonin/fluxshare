@@ -8,6 +8,10 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
     }
     if var("CARGO_CFG_TARGET_OS") == "macos" {
+        // WebRTC's static archive contains Objective-C categories (including NSString
+        // conversions). The final executable must link those objects for runtime dispatch.
+        println!("cargo:rustc-link-arg=-ObjC");
+
         // The ScreenCaptureKit bridge uses @rpath Swift libraries in the system dyld cache.
         // Add the system path to both the test executable and the distributed binary.
         println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
