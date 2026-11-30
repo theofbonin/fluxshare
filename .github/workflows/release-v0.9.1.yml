@@ -15,16 +15,21 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    container: debian:13
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang libglib2.0-dev libfontconfig-dev libxkbcommon-dev libwayland-dev flatpak
+          apt-get update
+          apt-get install -y ca-certificates curl git build-essential pkg-config xz-utils libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang libglib2.0-dev libfontconfig-dev libxkbcommon-dev libwayland-dev flatpak
           pkg-config --exists glib-2.0 gobject-2.0 gio-2.0
-          rustup update stable --no-self-update
-          rustup default stable
+          pkg-config --modversion libpipewire-0.3
+          curl --fail --silent --show-error --location https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           mkdir -p tools/clang
           curl --fail --silent --show-error --location --retry 3 https://commondatastorage.googleapis.com/chromium-browser-clang/Linux_x64/clang-llvmorg-23-init-10931-g20b6ec66-11.tar.xz | tar -xJ -C tools/clang
           flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
