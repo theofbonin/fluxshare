@@ -3,6 +3,7 @@
 
 mod codec;
 mod playback;
+pub use playback::NotificationSound;
 mod share;
 mod watch;
 mod yuv;
@@ -104,6 +105,8 @@ mod hwdec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallEvent {
+    ParticipantJoined,
+    ParticipantLeft,
     /// A remote participant published a screen share.
     StreamStarted { identity: String },
     /// A remote participant stopped its screen share (or left).
@@ -279,11 +282,13 @@ async fn event_loop(
     tx: mpsc::Sender<CallEvent>,
 ) {
     let mut streaming: HashSet<String> = HashSet::new();
+    let mut participants = HashSet::new();
 
     // Initial state: announce our codecs and report streams already running.
     if let Some(inner) = inner.upgrade() {
         inner.negotiation.announce(&inner.room).await;
         for (identity, participant) in inner.room.remote_participants() {
+            participants.insert(identity.to_string());
             if has_screen_share(&participant) && streaming.insert(identity.to_string()) {
                 let _ = tx.send(CallEvent::StreamStarted { identity: identity.to_string() }).await;
             }
@@ -293,6 +298,11 @@ async fn event_loop(
     while let Some(event) = room_events.recv().await {
         let Some(inner) = inner.upgrade() else { break };
         match event {
+            RoomEvent::ParticipantConnected(participant) => {
+                if participants.insert(participant.identity().to_string()) {
+                    let _ = tx.send(CallEvent::ParticipantJoined).await;
+                }
+            }
             RoomEvent::ParticipantActive(_) | RoomEvent::Reconnected => {
                 inner.negotiation.announce(&inner.room).await;
             }
@@ -333,6 +343,9 @@ async fn event_loop(
             }
             RoomEvent::ParticipantDisconnected(participant) => {
                 let identity = participant.identity().to_string();
+                if participants.remove(&identity) {
+                    let _ = tx.send(CallEvent::ParticipantLeft).await;
+                }
                 inner.negotiation.forget(&identity);
                 if let Some(w) = inner.watchers.lock().unwrap().get(&identity) {
                     w.close();

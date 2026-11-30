@@ -13,6 +13,7 @@ slint::include_modules!();
 
 pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     let s = app.global::<UiState>();
+    crate::appearance::install(&s, app.as_weak());
     let send = move |c: UiCommand| {
         let _ = tx.send(c);
     };
@@ -64,6 +65,10 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     });
     on!(on_select_guild, (id), |app, s| Some(UiCommand::SelectGuild(id.to_string())));
     on!(on_join_channel, (id), |app, s| {
+        if !s.get_joining().is_empty() {
+            return;
+        }
+        s.set_error_text(SharedString::new());
         // Show ourselves in the channel right away, greyed out until connected.
         s.set_joining(id.clone());
         mark_joining(&s);
@@ -201,6 +206,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
         BackendEvent::LoggedOut => {
             end_watch(app);
             s.set_logged_in(false);
+            s.set_appearance_open(false);
             s.set_settings_open(false);
             s.set_picking_audio(false);
             s.set_picking_source(false);
@@ -250,6 +256,11 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_picking_audio(false);
             s.set_picking_source(false);
         }
+        BackendEvent::JoinRejected(error) => {
+            s.set_joining(SharedString::new());
+            mark_joining(&s);
+            s.set_error_text(error.into());
+        }
         BackendEvent::AudioApps(apps) => {
             let items: Vec<AudioAppItem> =
                 apps.into_iter().map(|a| AudioAppItem { pid: a.pid as i32, name: a.name.into() }).collect();
@@ -268,11 +279,17 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             SOURCES_SHOWN.with(|t| t.set(Some(std::time::Instant::now())));
         }
         BackendEvent::ShareStarted { status } => {
+            if !s.get_sharing() {
+                media::NotificationSound::StreamStarted.play();
+            }
             s.set_share_status(status.into());
             s.set_sharing(true);
         }
         BackendEvent::ShareStatus(status) => s.set_share_status(status.into()),
         BackendEvent::ShareStopped => {
+            if s.get_sharing() {
+                media::NotificationSound::StreamStopped.play();
+            }
             s.set_sharing(false);
             s.set_share_viewers(SharedString::new());
             s.set_preview_frame(Image::default());

@@ -1,9 +1,14 @@
+import { UiState } from "state.slint";
+
 export global Theme {
     out property <color> border: #2b384c;
     out property <color> highlight: #a6baff;
-    out property <color> bg: #10141c;
-    out property <color> panel: #171e2a;
-    out property <color> surface: #111822;
+    out property <color> bg: UiState.theme-start.mix(#0d1118, 0.8);
+    out property <color> panel: UiState.theme-start.mix(#1b2230, 0.7);
+    out property <brush> workspace: UiState.theme-gradient
+        ? @linear-gradient(135deg, UiState.theme-start, UiState.theme-end)
+        : UiState.theme-start;
+    out property <color> surface: UiState.theme-start.mix(#111822, 0.75);
     out property <color> hover: #222d3e;
     out property <color> selected: #293958;
     out property <color> text: #edf3ff;

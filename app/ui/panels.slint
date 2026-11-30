@@ -1,4 +1,4 @@
-import { Button, CheckBox, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiState, GuildItem, ChannelItem, MemberItem, ConfirmationAction } from "state.slint";
 
@@ -37,7 +37,7 @@ component GuildIcon inherits Rectangle {
     border-radius: selected ? 12px : 15px;
     border-width: 1px;
     border-color: selected ? Theme.highlight : Theme.border;
-    background: selected ? Theme.accent : ta.has-hover ? Theme.selected : Theme.surface;
+    background: selected ? Theme.accent : ta.has-hover ? Theme.selected : Theme.panel;
     Text {
         text: guild.initials;
         color: Theme.text;
@@ -135,22 +135,31 @@ component MemberRow inherits Rectangle {
 component ChannelRow inherits VerticalLayout {
     in property <ChannelItem> ch;
     property <bool> current: UiState.current-channel == ch.id;
+    property <bool> connecting: UiState.joining == ch.id;
     spacing: 1px;
     Rectangle {
         height: 36px;
         border-radius: 7px;
-        background: current ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+        background: (current || connecting) ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
         HorizontalLayout {
             padding-left: 8px;
             padding-right: 8px;
             spacing: 8px;
-            Text {
+            if connecting: VerticalLayout {
+                alignment: center;
+                Spinner {
+                    width: 14px;
+                    height: 14px;
+                    indeterminate: true;
+                }
+            }
+            if !connecting: Text {
                 text: current ? "●" : "○";
                 color: current ? Theme.ok : Theme.muted;
                 vertical-alignment: center;
             }
             Text {
-                text: ch.name;
+                text: connecting ? @tr("{} · Connecting…", ch.name) : ch.name;
                 horizontal-alignment: left;
                 horizontal-stretch: 1;
                 color: current ? Theme.text : Theme.muted;
@@ -160,6 +169,7 @@ component ChannelRow inherits VerticalLayout {
             }
         }
         ta := TouchArea {
+            enabled: UiState.joining == "";
             mouse-cursor: current ? default : pointer;
             clicked => {
                 if (!current) {
@@ -300,7 +310,7 @@ export component ChannelPanel inherits Rectangle {
                 clicked => { UiState.error-text = ""; }
             }
         }
-        if UiState.current-channel != "": VoicePanel { }
+        if UiState.current-channel != "" && UiState.joining == "": VoicePanel { }
         if UiState.update-version != "": Rectangle {
             height: 28px;
             background: update-ta.has-hover ? Theme.hover : Theme.bg;
@@ -334,7 +344,11 @@ export component ChannelPanel inherits Rectangle {
                 IconButton {
                     icon: @image-url("icons/settings.svg");
                     label: @tr("Settings");
-                    clicked => { UiState.settings-open = !UiState.settings-open; }
+                    clicked => {
+                        UiState.appearance-open = false;
+                        UiState.theme-error = "";
+                        UiState.settings-open = !UiState.settings-open;
+                    }
                 }
             }
         }

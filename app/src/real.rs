@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use fluxer_api::{BrowserLogin, Event as GwEvent, GatewayHandle, Instance, LoginOutcome, Snapshot};
-use media::{Call, CallEvent, Encoder, PixelFormat, ShareHandle, ShareOptions, VideoFrame};
+use media::{Call, CallEvent, Encoder, NotificationSound, PixelFormat, ShareHandle, ShareOptions, VideoFrame};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -43,8 +43,21 @@ struct Voice {
     /// Our connection id (from the voice grant).
     conn: Option<String>,
     call: Option<Call>,
+    connected_once: bool,
+    peers: HashMap<String, bool>,
     /// Last E2EE state applied to a call joined with a key; `None` = joined without a key.
     e2ee: Option<bool>,
+}
+
+impl Voice {
+    fn peer_streams(&self, snap: &Snapshot) -> HashMap<String, bool> {
+        snap.guilds.iter().find(|g| g.id == self.guild_id)
+            .and_then(|g| g.voice_channels.iter().find(|c| c.id == self.channel_id))
+            .into_iter().flat_map(|c| &c.members)
+            .filter(|m| Some(m.connection_id.as_str()) != self.conn.as_deref())
+            .map(|m| (m.identity(), m.self_stream))
+            .collect()
+    }
 }
 
 /// Audio sent with a window share.
@@ -517,7 +530,7 @@ impl State {
                 GwEvent::Ready | GwEvent::GuildsChanged => pending.guilds = true,
                 GwEvent::VoiceStatesChanged { guild_id, channel_id } => {
                     pending.channels |= guild_id == self.selected;
-                    pending.ours |= self.voice.as_ref().is_some_and(|v| Some(&v.channel_id) == channel_id.as_ref());
+                    pending.ours |= self.voice.as_ref().is_some_and(|v| v.guild_id == guild_id && Some(&v.channel_id) == channel_id.as_ref());
                 }
                 GwEvent::VoiceServer(vs) => self.on_voice_server(vs).await,
                 GwEvent::VoiceError(msg) => {
@@ -561,23 +574,36 @@ impl State {
             let gid = self.voice.as_ref().map(|v| v.guild_id.as_str());
             let guilds = gw.with_state(|s| s.guilds.iter().filter(|g| Some(g.id.as_str()) == gid).cloned().collect());
             let snap = Snapshot { guilds, ..Default::default() };
+            self.sync_peer_stream_sounds(&snap);
             self.sync_e2ee(&snap).await;
             self.check_watched_still_live(&snap);
         }
     }
 
     async fn join(&mut self, guild_id: String, channel_id: String) {
-        let Some(gw) = self.gw.clone() else { return };
+        let Some(gw) = self.gw.clone() else {
+            return self.ui.send(Ev::JoinRejected(tr!("Voice is unavailable.").into()));
+        };
         let snap = self.snapshot();
         let Some(ch) = snap.guilds.iter().find(|g| g.id == guild_id).and_then(|g| g.voice_channels.iter().find(|c| c.id == channel_id))
         else {
-            return self.ui.send(Ev::Error(tr!("Unknown channel.").into()));
+            return self.ui.send(Ev::JoinRejected(tr!("Unknown channel.").into()));
         };
         let channel_name = ch.name.clone();
         self.leave_voice().await;
         let epoch = self.next_epoch();
         gw.join_voice(&guild_id, &channel_id);
-        self.voice = Some(Voice { guild_id, channel_id, channel_name, epoch, conn: None, call: None, e2ee: None });
+        self.voice = Some(Voice {
+            guild_id,
+            channel_id,
+            channel_name,
+            epoch,
+            conn: None,
+            call: None,
+            connected_once: false,
+            peers: HashMap::new(),
+            e2ee: None,
+        });
         let tx = self.tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(JOIN_TIMEOUT).await;
@@ -660,6 +686,19 @@ impl State {
             .find(|m| m.identity() == identity)
     }
 
+    fn sync_peer_stream_sounds(&mut self, snap: &Snapshot) {
+        let Some(v) = self.voice.as_mut().filter(|v| v.call.is_some()) else { return };
+        let peers = v.peer_streams(snap);
+
+        if peers.iter().any(|(id, live)| *live && v.peers.get(id) != Some(&true)) {
+            NotificationSound::StreamStarted.play();
+        }
+        if v.peers.iter().any(|(id, live)| *live && peers.get(id) != Some(&true)) {
+            NotificationSound::StreamStopped.play();
+        }
+        v.peers = peers;
+    }
+
     /// Stops share and watch, leaves the LiveKit room and the voice channel.
     async fn leave_voice(&mut self) {
         self.stop_share().await;
@@ -673,6 +712,9 @@ impl State {
         }
         if let Some(gw) = &self.gw {
             gw.leave_voice();
+        }
+        if v.connected_once {
+            NotificationSound::Left.play();
         }
     }
 
@@ -711,6 +753,8 @@ impl State {
 
     async fn on_call(&mut self, ev: CallEvent) {
         match ev {
+            CallEvent::ParticipantJoined => NotificationSound::Joined.play(),
+            CallEvent::ParticipantLeft => NotificationSound::Left.play(),
             CallEvent::StreamStarted { .. } => {}
             CallEvent::StreamEnded { identity } => self.unwatch(&identity),
             CallEvent::Disconnected(msg) => {
@@ -738,12 +782,17 @@ impl State {
                 let current = self.voice.as_ref().is_some_and(|v| v.epoch == epoch && v.call.is_none());
                 match res {
                     Ok((call, rx)) if current => {
+                        let snap = self.snapshot();
                         let v = self.voice.as_mut().expect("checked");
                         v.call = Some(call);
+                        v.peers = v.peer_streams(&snap);
+                        if !v.connected_once {
+                            NotificationSound::Joined.play();
+                            v.connected_once = true;
+                        }
                         let (channel_id, channel_name) = (v.channel_id.clone(), v.channel_name.clone());
                         self.call_rx = Some(rx);
                         self.ui.send(Ev::Joined { channel_id, channel_name });
-                        let snap = self.snapshot();
                         self.sync_e2ee(&snap).await;
                         self.send_channels(&snap);
                     }
@@ -1303,12 +1352,12 @@ fn api_message(e: &anyhow::Error) -> String {
 // (Windows: settings in %APPDATA%\fluxshare\; no restore tokens, our own picker is shown.)
 
 #[cfg(windows)]
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA").filter(|v| !v.is_empty())?).join("fluxshare"))
 }
 
 #[cfg(not(windows))]
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

@@ -1,11 +1,72 @@
-//! Remote screen-share audio output with per-stream volume.
-//! Linux: one PipeWire playback stream per watched stream. Windows: one WASAPI shared-mode
-//! stream per watched stream. Elsewhere: not yet (silent).
+//! Local playback for remote screen-share audio and notification sounds.
+//! Linux uses PipeWire and Windows uses WASAPI shared mode.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use anyhow::Result;
+
+/// Short, generated cues played only through local output.
+#[derive(Clone, Copy, Debug)]
+pub enum NotificationSound {
+    Joined,
+    Left,
+    StreamStarted,
+    StreamStopped,
+}
+
+impl NotificationSound {
+    pub fn play(self) {
+        use std::sync::{OnceLock, mpsc::SyncSender};
+
+        static OUTPUT: OnceLock<Option<SyncSender<NotificationSound>>> = OnceLock::new();
+        let output = OUTPUT.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<NotificationSound>(8);
+            std::thread::Builder::new()
+                .name("fluxshare-notifications".into())
+                .spawn(move || {
+                    let mut player = None;
+                    for sound in rx {
+                        if player.is_none() {
+                            match Player::new(Arc::new(AtomicU32::new(1.0f32.to_bits()))) {
+                                Ok(output) => player = Some(output),
+                                Err(error) => {
+                                    tracing::debug!(%error, "notification audio unavailable");
+                                    continue;
+                                }
+                            }
+                        }
+                        let notes = match sound {
+                            Self::Joined => [440.0, 660.0],
+                            Self::Left => [660.0, 440.0],
+                            Self::StreamStarted => [680.0, 920.0],
+                            Self::StreamStopped => [920.0, 680.0],
+                        };
+                        if let Some(output) = &player {
+                            let mut pcm = Vec::with_capacity(3360 * 4);
+                            // Two 70 ms notes at 48 kHz stereo, with fades to avoid clicks.
+                            for frequency in notes {
+                                for sample in 0..3360 {
+                                    let envelope = sample.min(3359 - sample).min(240) as f32 / 240.0;
+                                    let phase = std::f32::consts::TAU * frequency * sample as f32 / 48_000.0;
+                                    let value = (phase.sin() * envelope * 2300.0) as i16;
+                                    pcm.extend([value, value]);
+                                }
+                            }
+                            output.push(&pcm);
+                            std::thread::sleep(std::time::Duration::from_millis(180));
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(output) = output {
+            let _ = output.try_send(self);
+        }
+    }
+}
+
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Player;
