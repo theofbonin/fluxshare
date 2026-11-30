@@ -233,3 +233,45 @@ msgstr "Ninguém assistindo"
 
 msgid "Connecting…"
 msgstr "Conectando…"
+
+msgid "Appearance"
+msgstr "Aparência"
+
+msgid "Graphite"
+msgstr "Grafite"
+
+msgid "Aurora"
+msgstr "Aurora"
+
+msgid "Ember"
+msgstr "Brasa"
+
+msgid "Custom theme active"
+msgstr "Tema personalizado ativo"
+
+msgid "Custom colors (hex)"
+msgstr "Cores personalizadas (hex)"
+
+msgid "Use a gradient"
+msgstr "Usar degradê"
+
+msgid "Generate colors"
+msgstr "Gerar cores"
+
+msgid "Start color"
+msgstr "Cor inicial"
+
+msgid "End color"
+msgstr "Cor final"
+
+msgid "Apply custom theme"
+msgstr "Aplicar tema personalizado"
+
+msgid "{} · Connecting…"
+msgstr "{} · Conectando…"
+
+msgid "Connecting to voice…"
+msgstr "Conectando ao canal de voz…"
+
+msgid "Waiting for the voice connection."
+msgstr "Aguardando a conexão de voz."

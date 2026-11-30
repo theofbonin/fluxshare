@@ -54,6 +54,17 @@ export global UiState {
 
     // settings
     in-out property <bool> settings-open;
+    in-out property <bool> appearance-open;
+    in-out property <int> theme-preset;
+    in-out property <bool> theme-gradient;
+    in-out property <bool> custom-gradient;
+    in-out property <string> theme-start-hex: "#111822";
+    in-out property <string> theme-end-hex: "#263956";
+    in-out property <color> theme-start: #111822;
+    in-out property <color> theme-end: #263956;
+    in-out property <string> theme-error;
+    callback apply-theme(int, bool, string, string);
+    callback generate-theme(bool);
     in-out property <bool> add-server-open;        // "+" info panel (create/join servers on the web)
     in-out property <int> quality: 0;              // 0 = 720p30, 1 = 1080p30, 2 = 1080p60
     in-out property <bool> manual-window-audio;

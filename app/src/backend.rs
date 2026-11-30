@@ -185,6 +185,7 @@ pub enum BackendEvent {
     Channels { guild_id: String, channels: Vec<ChannelInfo> },
     Joined { channel_id: String, channel_name: String },
     Left,
+    JoinRejected(String),
     AudioApps(Vec<AudioAppInfo>),
     /// Windows: show our source picker.
     #[cfg(windows)]

@@ -78,6 +78,9 @@ fn pt(en: &str) -> Option<&'static str> {
         "Invalid code." => "Código inválido.",
         "Invalid email or password." => "E-mail ou senha inválidos.",
         // voice / sharing / watching
+        "Voice is unavailable." => "A conexão de voz está indisponível.",
+        "Enter six hex digits per color, e.g. #263956." => "Insira seis dígitos hexadecimais por cor, como #263956.",
+        "Theme applied, but it could not be saved." => "O tema foi aplicado, mas não pôde ser salvo.",
         "Unknown channel." => "Canal desconhecido.",
         "Voice disconnected: {}" => "Voz desconectada: {}",
         "Could not join voice: {}" => "Não foi possível entrar na voz: {}",

@@ -177,25 +177,32 @@ impl State {
                 self.send_channels();
             }
             UiCommand::Join { guild_id, channel_id } => {
-                self.join_task.take().inspect(JoinHandle::abort);
-                self.remove_me();
-                let me = MemberInfo { id: ME.into(), name: self.user.clone(), live: false, me: true, viewers: Vec::new() };
-                let name = self.channel_mut(&channel_id).map(|c| {
-                    c.members.push(me);
-                    c.name.to_string()
-                });
-                let Some(channel_name) = name else {
-                    self.ui.send(Ev::Error(tr!("Unknown channel.").into()));
+                let Some(channel_name) = self.guilds.iter().find(|g| g.id == guild_id)
+                    .and_then(|g| g.channels.iter().find(|c| c.id == channel_id))
+                    .map(|c| c.name.to_string())
+                else {
+                    self.ui.send(Ev::JoinRejected(tr!("Unknown channel.").into()));
                     return;
                 };
+                self.join_task.take().inspect(JoinHandle::abort);
+                self.remove_me();
+                self.sharing = false;
+                self.update_preview();
+                let me = MemberInfo { id: ME.into(), name: self.user.clone(), live: false, me: true, viewers: Vec::new() };
+                if let Some(channel) = self.channel_mut(&channel_id) {
+                    channel.members.push(me);
+                }
                 self.stop_watch();
                 self.selected = guild_id;
-                self.joined = Some(channel_id.clone());
+                if self.joined.replace(channel_id.clone()).is_some() {
+                    media::NotificationSound::Left.play();
+                }
                 self.send_channels();
                 // Like a real join: listed at once, connected a moment later (instant in the demo).
                 let (ui, delay) = (self.ui.clone(), self.join_delay);
                 self.join_task = Some(tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
+                    media::NotificationSound::Joined.play();
                     ui.send(Ev::Joined { channel_id, channel_name });
                 }));
             }
@@ -205,7 +212,9 @@ impl State {
                 self.update_preview();
                 self.stop_watch();
                 self.remove_me();
-                self.joined = None;
+                if self.joined.take().is_some() {
+                    media::NotificationSound::Left.play();
+                }
                 self.ui.send(Ev::Left);
                 self.send_channels();
             }
@@ -318,7 +327,9 @@ impl State {
                 self.update_preview();
                 self.stop_watch();
                 self.remove_me();
-                self.joined = None;
+                if self.joined.take().is_some() {
+                    media::NotificationSound::Left.play();
+                }
                 self.selected.clear();
                 self.ui.send(Ev::LoggedOut);
             }
@@ -385,8 +396,13 @@ impl State {
     }
 
     fn remove_me(&mut self) {
+        let was_live = self.guilds.iter().flat_map(|g| &g.channels)
+            .flat_map(|c| &c.members).any(|m| m.me && m.live);
         for c in self.guilds.iter_mut().flat_map(|g| &mut g.channels) {
             c.members.retain(|m| !m.me);
+        }
+        if was_live {
+            self.ui.send(Ev::ShareStopped);
         }
     }
 

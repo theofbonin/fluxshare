@@ -1,4 +1,4 @@
-import { Button, CheckBox, ScrollView, Slider } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiState, ConfirmationAction, StreamItem } from "state.slint";
 import { SelfPreview } from "preview.slint";
@@ -170,6 +170,91 @@ component AddServerView inherits Card {
     }
 }
 
+component AppearanceView inherits Card {
+    card-width: 344px;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        Text {
+            text: @tr("Appearance");
+            color: Theme.text;
+            font-size: 18px;
+            font-weight: 700;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            for preset[i] in [@tr("Graphite"), @tr("Aurora"), @tr("Ember")]: Button {
+                text: preset;
+                primary: UiState.theme-preset == i;
+                clicked => { UiState.apply-theme(i, false, "", ""); }
+            }
+        }
+        Rectangle {
+            height: 32px;
+            border-width: 1px;
+            border-radius: 6px;
+            border-color: Theme.border;
+            background: Theme.workspace;
+        }
+        if UiState.theme-preset == 3: Text {
+            text: @tr("Custom theme active");
+            color: Theme.muted;
+            font-size: 12px;
+        }
+        Text {
+            text: @tr("Custom colors (hex)");
+            color: Theme.text;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            gradient := CheckBox {
+                text: @tr("Use a gradient");
+                checked: UiState.custom-gradient;
+            }
+            Button {
+                text: @tr("Generate colors");
+                clicked => { UiState.generate-theme(gradient.checked); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            start-color := LineEdit {
+                min-width: 0px;
+                accessible-label: @tr("Start color");
+                text: UiState.theme-start-hex;
+                placeholder-text: "#111822";
+            }
+            end-color := LineEdit {
+                min-width: 0px;
+                accessible-label: @tr("End color");
+                text: UiState.theme-end-hex;
+                placeholder-text: "#263956";
+                enabled: gradient.checked;
+            }
+        }
+        if UiState.theme-error != "": Text {
+            text: UiState.theme-error;
+            color: Theme.error;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: @tr("Back");
+                clicked => {
+                    UiState.theme-error = "";
+                    UiState.appearance-open = false;
+                }
+            }
+            Button {
+                text: @tr("Apply custom theme");
+                primary: true;
+                clicked => { UiState.apply-theme(3, gradient.checked, start-color.text, end-color.text); }
+            }
+        }
+    }
+}
+
 component SettingsView inherits Card {
     card-width: 360px;
     VerticalLayout {
@@ -272,6 +357,10 @@ component SettingsView inherits Card {
                         UiState.set-language(i);
                     }
                 }
+            }
+            Button {
+                text: @tr("Appearance");
+                clicked => { UiState.appearance-open = true; }
             }
             Text {
                 text: @tr("Signed in as {}", UiState.user-name);
@@ -503,8 +592,8 @@ component VideoView inherits VerticalLayout {
 }
 
 export component MainArea inherits Rectangle {
-    background: Theme.surface;
-    property <int> view: UiState.settings-open ? 1 : UiState.add-server-open ? 5 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.streams.length > 0 ? 3 : 0;
+    background: Theme.workspace;
+    property <int> view: UiState.settings-open ? (UiState.appearance-open ? 6 : 1) : UiState.add-server-open ? 5 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.streams.length > 0 ? 3 : 0;
     if view == 0: VerticalLayout {
         padding: 20px;
         spacing: 12px;
@@ -520,9 +609,9 @@ export component MainArea inherits Rectangle {
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
-                if UiState.current-channel != "": Text {
-                    text: UiState.sharing ? @tr("● Live") : @tr("● Connected");
-                    color: UiState.sharing ? Theme.error : Theme.ok;
+                if UiState.current-channel != "" || UiState.joining != "": Text {
+                    text: UiState.joining != "" ? @tr("Connecting…") : UiState.sharing ? @tr("● Live") : @tr("● Connected");
+                    color: UiState.joining != "" ? Theme.highlight : UiState.sharing ? Theme.error : Theme.ok;
                     font-size: 12px;
                     vertical-alignment: center;
                 }
@@ -541,7 +630,7 @@ export component MainArea inherits Rectangle {
                     alignment: center;
                     Rectangle {
                         width: min(root.width - 40px, 440px);
-                        background: @linear-gradient(145deg, #202d46, Theme.panel);
+                        background: Theme.panel;
                         border-color: Theme.border;
                         border-width: 1px;
                         border-radius: 16px;
@@ -576,18 +665,18 @@ export component MainArea inherits Rectangle {
                                 }
                             }
                             Text {
-                                text: UiState.current-channel == "" ? @tr("Join a voice channel") : UiState.sharing ? @tr("You’re sharing live") : UiState.current-channel-name;
+                                text: UiState.joining != "" ? @tr("Connecting to voice…") : UiState.current-channel == "" ? @tr("Join a voice channel") : UiState.sharing ? @tr("You’re sharing live") : UiState.current-channel-name;
                                 color: Theme.text;
                                 font-size: 24px;
                                 font-weight: 700;
                                 overflow: elide;
                             }
                             Text {
-                                text: UiState.current-channel == "" ? @tr("Choose a channel from the sidebar to share your screen or watch a live stream.") : UiState.sharing ? @tr("You can stop sharing from the voice controls in the sidebar.") : @tr("Start sharing below, or select a live member in the sidebar to watch their stream.");
+                                text: UiState.joining != "" ? @tr("Waiting for the voice connection.") : UiState.current-channel == "" ? @tr("Choose a channel from the sidebar to share your screen or watch a live stream.") : UiState.sharing ? @tr("You can stop sharing from the voice controls in the sidebar.") : @tr("Start sharing below, or select a live member in the sidebar to watch their stream.");
                                 color: Theme.muted;
                                 wrap: word-wrap;
                             }
-                            if UiState.current-channel != "" && !UiState.sharing: HorizontalLayout {
+                            if UiState.current-channel != "" && UiState.joining == "" && !UiState.sharing: HorizontalLayout {
                                 spacing: 8px;
                                 Button {
                                     text: @tr("Share screen");
@@ -609,6 +698,7 @@ export component MainArea inherits Rectangle {
         width: 100%;
         height: 100%;
     }
+    if view == 6: AppearanceView { width: 100%; height: 100%; }
     if view == 1: SettingsView {
         width: 100%;
         height: 100%;
