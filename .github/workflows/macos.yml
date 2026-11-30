@@ -1,0 +1,37 @@
+name: macOS
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Run application tests
+        run: cargo test --locked -p fluxshare
+      - name: Build FluxShare
+        run: cargo build --locked --release -p fluxshare
+      - name: Archive FluxShare
+        run: tar -czf "fluxshare-macos-${{ matrix.arch }}.tar.gz" -C target/release fluxshare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fluxshare-macos-${{ matrix.arch }}
+          path: fluxshare-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error

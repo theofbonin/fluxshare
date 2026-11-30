@@ -1,5 +1,6 @@
 //! Screen/window capture and per-app audio capture.
-//! Linux: xdg-desktop-portal + PipeWire. Windows: Windows.Graphics.Capture + WASAPI process loopback.
+//! Linux uses the desktop portal and PipeWire, Windows uses Graphics Capture and WASAPI,
+//! and macOS uses ScreenCaptureKit for video.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -17,6 +18,11 @@ pub use windows::{
     AudioCapture, Capture, Source, capture_all_audio_except, capture_app_audio, list_audio_apps,
     list_sources, pick, playing_audio_apps, set_streaming_priority,
 };
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{Capture, Source, list_sources, pick};
 
 /// While a capture is idle (`Capture::set_idle`), at most one frame per this interval is
 /// processed and delivered.

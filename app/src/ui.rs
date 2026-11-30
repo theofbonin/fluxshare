@@ -89,7 +89,7 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         s.set_picking_audio(false);
         Some(UiCommand::CancelShareWindow)
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     on!(on_pick_source, (id), |app, s| {
         // The list appears where the "Share window" button was: the second click of a
         // double-click must not pick whatever window lands under the mouse.
@@ -99,7 +99,7 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         s.set_picking_source(false);
         Some(UiCommand::PickSource(id.to_string()))
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     on!(on_cancel_source_pick, (), |app, s| {
         s.set_picking_source(false);
         Some(UiCommand::CancelSourcePick)
@@ -268,7 +268,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_settings_open(false);
             s.set_picking_audio(true);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         BackendEvent::Sources { title, sources } => {
             let items: Vec<SourceItem> =
                 sources.into_iter().map(|x| SourceItem { id: x.id.into(), title: x.title.into() }).collect();
@@ -440,10 +440,10 @@ pub fn show_preview(app: &AppWindow, buf: SharedPixelBuffer<Rgba8Pixel>) {
 }
 
 /// Clicks on the source picker this soon after it appeared are ignored (see `on_pick_source`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const PICK_GUARD: Duration = Duration::from_millis(500);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 thread_local! {
     /// When the source picker was last shown.
     static SOURCES_SHOWN: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
@@ -540,7 +540,8 @@ pub fn open_url(url: &str) {
 
 #[cfg(not(windows))]
 pub fn open_url(url: &str) {
-    match std::process::Command::new("xdg-open").arg(url).spawn() {
+    let command = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    match std::process::Command::new(command).arg(url).spawn() {
         // Reap the child so it does not linger as a zombie.
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(e) => eprintln!("could not open browser: {e}; open {url} manually"),

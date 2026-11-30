@@ -236,7 +236,7 @@ impl State {
                 self.start_share(app);
             }
             UiCommand::CancelShareWindow => {}
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             UiCommand::PickSource(_) | UiCommand::CancelSourcePick => {}
             UiCommand::StopShare => {
                 self.sharing = false;
