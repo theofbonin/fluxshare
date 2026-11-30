@@ -84,8 +84,7 @@ Login token and portal restore tokens live in `~/.config/fluxshare/` (Windows: `
 The experimental macOS build supports watching streams with audio and sharing a
 display or individual window. Outgoing macOS shares contain video only.
 
-On an Apple Silicon or Intel Mac, install stable Rust and a current Xcode
-toolchain, then build and run from the repository:
+On an Apple Silicon or Intel Mac, install stable Rust and Xcode 26.3 with the macOS 26 SDK, then build and run from the repository:
 
 ```sh
 cargo build --locked --release -p fluxshare
