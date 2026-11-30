@@ -293,3 +293,24 @@ msgstr "3. Entre aqui. Sua comunidade já vai aparecer, pronta para transmitir."
 
 msgid "Got it"
 msgstr "Entendi"
+
+msgid "What’s new"
+msgstr "Novidades"
+
+msgid "Version {}"
+msgstr "Versão {}"
+
+msgid "Loading release notes…"
+msgstr "Carregando novidades…"
+
+msgid "Fixed a crash when joining voice channels on macOS."
+msgstr "Corrigido um travamento ao entrar em canais de voz no macOS."
+
+msgid "The macOS download is now built for Apple Silicon."
+msgstr "O pacote do macOS agora é compilado para Apple Silicon."
+
+msgid "Release notes are unavailable in the app. You can check GitHub for this version."
+msgstr "As novidades estão indisponíveis no app. Consulte esta versão no GitHub."
+
+msgid "View release on GitHub"
+msgstr "Ver versão no GitHub"

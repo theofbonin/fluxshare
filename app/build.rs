@@ -7,6 +7,13 @@ fn main() {
     if var("CARGO_CFG_TARGET_OS") == "linux" && var("CARGO_CFG_TARGET_ENV") == "gnu" {
         println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
     }
+    if var("CARGO_CFG_TARGET_OS") == "windows" {
+        println!("cargo:rerun-if-changed=fluxshare.rc");
+        println!("cargo:rerun-if-changed=../packaging/windows/fluxshare.ico");
+        embed_resource::compile("fluxshare.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("embed the FluxShare executable icon");
+    }
     if var("CARGO_CFG_TARGET_OS") == "macos" {
         // WebRTC's static archive contains Objective-C categories (including NSString
         // conversions). The final executable must link those objects for runtime dispatch.

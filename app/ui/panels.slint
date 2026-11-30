@@ -346,6 +346,7 @@ export component ChannelPanel inherits Rectangle {
                     label: @tr("Settings");
                     clicked => {
                         UiState.appearance-open = false;
+                        UiState.patch-notes-open = false;
                         UiState.theme-error = "";
                         UiState.settings-open = !UiState.settings-open;
                     }

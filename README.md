@@ -57,7 +57,7 @@ Download from [Releases](https://github.com/theofbonin/fluxshare/releases):
 | Any Linux (offline Flatpak) | `fluxshare-*-x86_64.flatpak` | `flatpak install --user fluxshare-*.flatpak` (also updates from the repo above) |
 | Debian 13 / Ubuntu 24.04+ | `fluxshare-*-amd64.deb` | `sudo apt install ./fluxshare-*.deb` |
 | Other Linux | `fluxshare-*-linux-x64.tar.gz` | Unpack, run `./fluxshare` (needs glibc ≥ 2.39, PipeWire) |
-| macOS (preview, Apple Silicon) | `fluxshare-*-macos-arm64.tar.gz` | Unpack, run `./fluxshare` (see [macOS](#macos-preview)) |
+| macOS (preview, Apple Silicon) | `fluxshare-*-macos-arm64.tar.gz` | Unpack and open `FluxShare.app` (see [macOS](#macos-preview)) |
 
 Releases are marked as pre-releases while FluxShare is young. Each release has a `SHA256SUMS` file to check downloads.
 
@@ -94,10 +94,13 @@ To also remove your login and settings, delete the folder listed under [Privacy]
 
 ## macOS (preview)
 
+Extract the archive and open `FluxShare.app` in Finder. The archive also includes a
+`./fluxshare` shortcut for starting the app from Terminal.
+
 The macOS build is new and still being tested. It supports watching streams with audio and sharing a
 display or a single window; outgoing macOS shares are video only.
 
-The app is not signed by Apple. If macOS refuses to open it, run `xattr -d com.apple.quarantine fluxshare`
+The app is not notarized. If macOS refuses to open it, run `xattr -dr com.apple.quarantine FluxShare.app`
 in the unpacked folder once. When you share for the first time, allow *Screen & System Audio
 Recording* in System Settings if asked, then pick the display or window in FluxShare's list.
 

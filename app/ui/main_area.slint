@@ -255,6 +255,57 @@ component AppearanceView inherits Card {
     }
 }
 
+component PatchNotesView inherits Card {
+    card-width: 500px;
+    init => { UiState.load-patch-notes(); }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text {
+            text: @tr("What’s new");
+            color: Theme.text;
+            font-size: 20px;
+            font-weight: 700;
+        }
+        Text {
+            text: @tr("Version {}", UiState.app-version);
+            color: Theme.highlight;
+            font-size: 12px;
+        }
+        notes-scroll := ScrollView {
+            height: min(notes.preferred-height, root.height - 150px);
+            content-width: self.width;
+            content-height: notes.preferred-height;
+            notes := Text {
+                x: 0;
+                y: 0;
+                width: notes-scroll.width - 14px;
+                height: self.preferred-height;
+                horizontal-alignment: left;
+                text: UiState.patch-notes-loading ? @tr("Loading release notes…")
+                    : UiState.patch-notes != "" ? UiState.patch-notes
+                    : UiState.app-version == "0.9.3" // no-tr
+                    ? @tr("Fixed a crash when joining voice channels on macOS.") + "\n\n" // no-tr
+                        + @tr("The macOS download is now built for Apple Silicon.")
+                    : @tr("Release notes are unavailable in the app. You can check GitHub for this version.");
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: @tr("Back");
+                clicked => { UiState.patch-notes-open = false; }
+            }
+            Button {
+                text: @tr("View release on GitHub");
+                clicked => { UiState.open-patch-release(); }
+            }
+        }
+    }
+}
+
 component SettingsView inherits Card {
     card-width: 360px;
     VerticalLayout {
@@ -358,9 +409,16 @@ component SettingsView inherits Card {
                     }
                 }
             }
-            Button {
-                text: @tr("Appearance");
-                clicked => { UiState.appearance-open = true; }
+            HorizontalLayout {
+                spacing: 6px;
+                Button {
+                    text: @tr("Appearance");
+                    clicked => { UiState.appearance-open = true; }
+                }
+                Button {
+                    text: @tr("What’s new");
+                    clicked => { UiState.patch-notes-open = true; }
+                }
             }
             Text {
                 text: @tr("Signed in as {}", UiState.user-name);
@@ -593,7 +651,7 @@ component VideoView inherits VerticalLayout {
 
 export component MainArea inherits Rectangle {
     background: Theme.workspace;
-    property <int> view: UiState.settings-open ? (UiState.appearance-open ? 6 : 1) : UiState.add-server-open ? 5 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.streams.length > 0 ? 3 : 0;
+    property <int> view: UiState.settings-open ? (UiState.appearance-open ? 6 : UiState.patch-notes-open ? 7 : 1) : UiState.add-server-open ? 5 : UiState.picking-source ? 4 : UiState.picking-audio ? 2 : UiState.streams.length > 0 ? 3 : 0;
     if view == 0: VerticalLayout {
         padding: 20px;
         spacing: 12px;
@@ -698,6 +756,7 @@ export component MainArea inherits Rectangle {
         width: 100%;
         height: 100%;
     }
+    if view == 7: PatchNotesView { width: 100%; height: 100%; }
     if view == 6: AppearanceView { width: 100%; height: 100%; }
     if view == 1: SettingsView {
         width: 100%;

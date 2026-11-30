@@ -46,6 +46,33 @@ pub fn enabled(args: &[String]) -> bool {
 
 /// Binds the update button and starts the periodic check on the backend runtime.
 pub fn start(app: &AppWindow, rt: &tokio::runtime::Handle, quit: UnboundedSender<UiCommand>, check: bool) {
+    let state = app.global::<UiState>();
+    let notes_app = app.as_weak();
+    let notes_runtime = rt.clone();
+    state.on_load_patch_notes(move || {
+        let Some(app) = notes_app.upgrade() else { return };
+        let state = app.global::<UiState>();
+        if state.get_patch_notes_loading() || !state.get_patch_notes().is_empty()
+            || env!("CARGO_PKG_VERSION") == "0.9.3"
+        {
+            return;
+        }
+        state.set_patch_notes_loading(true);
+        let weak = app.as_weak();
+        notes_runtime.spawn(async move {
+            let notes = installed_release_notes().await;
+            if let Err(error) = &notes {
+                tracing::debug!(%error, "could not load release notes");
+            }
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                let state = app.global::<UiState>();
+                state.set_patch_notes_loading(false);
+                if let Ok(notes) = notes {
+                    state.set_patch_notes(notes.into());
+                }
+            });
+        });
+    });
     let weak = app.as_weak();
     let handle = rt.clone();
     app.global::<UiState>().on_install_update(move || {
@@ -139,6 +166,28 @@ fn client() -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .build()?)
+}
+
+pub fn installed_release_url() -> String {
+    format!("https://github.com/{REPO}/releases/tag/v{}", env!("CARGO_PKG_VERSION"))
+}
+
+async fn installed_release_notes() -> Result<String> {
+    let release: serde_json::Value = client()?
+        .get(format!("https://api.github.com/repos/{REPO}/releases/tags/v{}", env!("CARGO_PKG_VERSION")))
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let body = release.get("body").and_then(serde_json::Value::as_str).context("release notes missing")?;
+    // Generated GitHub notes use Markdown headings. The app presents them as plain text.
+    Ok(body.lines()
+        .filter(|line| !line.starts_with("**Full Changelog**:"))
+        .map(|line| line.trim_start_matches('#').trim_end().trim_start())
+        .collect::<Vec<_>>().join("\n").trim().to_owned())
 }
 
 async fn newer_release() -> Result<Option<String>> {

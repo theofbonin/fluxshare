@@ -178,7 +178,7 @@ jobs:
         run: |
           cargo build --locked --release -p fluxshare
           mkdir -p dist
-          tar -czf "dist/fluxshare-${{ needs.check.outputs.version }}-macos-arm64.tar.gz" -C target/release fluxshare
+          bash packaging/macos/build-app.sh target/release/fluxshare "dist/fluxshare-${{ needs.check.outputs.version }}-macos-arm64.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64

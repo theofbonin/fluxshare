@@ -1,6 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect x="4" y="4" width="120" height="120" rx="28" fill="#4641D9"/>
-  <rect x="24" y="34" width="80" height="52" rx="8" fill="none" stroke="#fff" stroke-width="8"/>
-  <path d="M52 100h24" stroke="#fff" stroke-width="8" stroke-linecap="round"/>
-  <path d="M56 50l20 10-20 10z" fill="#fff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#263575"/>
+      <stop offset="1" stop-color="#10192f"/>
+    </linearGradient>
+    <linearGradient id="frame" x1="0" y1="1" x2="1" y2="0" gradientUnits="objectBoundingBox">
+      <stop stop-color="#79a2ff"/>
+      <stop offset="1" stop-color="#6ce8e7"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#tile)"/>
+  <rect x="5" y="5" width="118" height="118" rx="27" fill="none" stroke="#758bdc" stroke-opacity=".38" stroke-width="2"/>
+  <path d="M21 73V40a10 10 0 0 1 10-10h51" fill="none" stroke="#9aaeff" stroke-width="7" stroke-linecap="round" opacity=".62"/>
+  <rect x="34" y="43" width="73" height="54" rx="10" fill="#151f3e" stroke="url(#frame)" stroke-width="7"/>
+  <path d="M63 57.5a2.5 2.5 0 0 0-4 2v21a2.5 2.5 0 0 0 4 2l17-10.5a2.4 2.4 0 0 0 0-4z" fill="#e9ffff"/>
 </svg>
