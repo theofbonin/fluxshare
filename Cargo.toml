@@ -25,3 +25,11 @@ panic = "abort"
 # webrtc-sys with lazy NVENC / opt-in NVDEC (see crates/media/README.md, "NVENC").
 [patch.crates-io]
 webrtc-sys = { path = "vendor/webrtc-sys" }
+
+# Keep the build folder small: full debug info made target/ reach ~90 GB.
+# Line numbers in backtraces are kept for our own code; dependencies get none.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
