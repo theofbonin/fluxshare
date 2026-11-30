@@ -69,11 +69,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install build dependencies
         run: |
-          apt-get install -y curl gnupg build-essential pkg-config xz-utils libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang libglib2.0-dev libfontconfig-dev libxkbcommon-dev libwayland-dev flatpak
+          apt-get install -y curl gnupg build-essential pkg-config xz-utils libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang libglib2.0-dev libfontconfig-dev libxkbcommon-dev libwayland-dev libva-dev flatpak
           curl --fail --silent --show-error --location https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           mkdir -p tools/clang
           curl --fail --silent --show-error --location --retry 3 https://commondatastorage.googleapis.com/chromium-browser-clang/Linux_x64/clang-llvmorg-23-init-10931-g20b6ec66-11.tar.xz | tar -xJ -C tools/clang
+          # NVIDIA encoder/decoder support only needs the CUDA headers at build time (docs/stack.md).
+          mkdir -p "$HOME/.local/cuda"
+          curl --fail --silent --show-error --location --retry 3 https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz | tar -xJ -C "$HOME/.local/cuda" --strip-components=1 --wildcards '*/include/*'
           flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak --user install --noninteractive flathub org.freedesktop.Platform//26.08
       - uses: Swatinem/rust-cache@v2
@@ -94,7 +97,9 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          packaging/build-release.sh
+          packaging/build-release.sh 2>&1 | tee build.log
+          # The build only warns when hardware video support is left out: never release such a build.
+          ! grep -E "cuda.h not found|libva not found" build.log
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux

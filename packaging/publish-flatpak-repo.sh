@@ -33,6 +33,8 @@ if [ ! -d "$SITE/repo" ]; then
   rm -rf "$SITE"; mkdir -p "$(dirname "$SITE")"
   git clone --depth 1 --branch gh-pages "$GIT_URL" "$SITE" 2>/dev/null || mkdir -p "$SITE"
   rm -rf "$SITE/.git"
+  # git does not keep the OSTree repo's empty directories.
+  [ ! -d "$SITE/repo" ] || mkdir -p "$SITE/repo"/{extensions,state,tmp/cache,refs/heads,refs/mirrors,refs/remotes}
 fi
 
 # Build the app dir (prebuilt binary on org.freedesktop.Platform) and export it, signed.
