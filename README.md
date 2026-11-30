@@ -4,6 +4,8 @@ A minimal, low-memory native client for [Fluxer](https://fluxer.com) focused on 
 log in, pick a server and voice channel, share your screen (with all apps' audio) or a window (with one app's audio),
 and watch other people's streams. Rust + Slint (software renderer) + LiveKit. ~25 MB RSS idle.
 
+> FluxShare is an unofficial, community-made app. It is not made by, endorsed by or affiliated with Fluxer.
+
 Settings: stream quality (720p30 by default / 1080p30 / 1080p60), encoder (Auto by default, VP8,
 H.264, or H.264 on an NVIDIA GPU on Linux), manual audio picker, and an optional preview of
 your own stream. Auto = VP8 at 720p; at 1080p the NVIDIA encoder when there is one, else VP8. The
@@ -55,6 +57,9 @@ Download from [Releases](https://github.com/theofbonin/fluxshare/releases):
 | Any Linux (offline Flatpak) | `fluxshare-*-x86_64.flatpak` | `flatpak install --user fluxshare-*.flatpak` (also updates from the repo above) |
 | Debian 13 / Ubuntu 24.04+ | `fluxshare-*-amd64.deb` | `sudo apt install ./fluxshare-*.deb` |
 | Other Linux | `fluxshare-*-linux-x64.tar.gz` | Unpack, run `./fluxshare` (needs glibc ≥ 2.39, PipeWire) |
+| macOS (preview, Apple Silicon / Intel) | `fluxshare-*-macos-arm64.tar.gz` / `-macos-x86_64.tar.gz` | Unpack, run `./fluxshare` (see [macOS](#macos-preview)) |
+
+Releases are marked as pre-releases while FluxShare is young. Each release has a `SHA256SUMS` file to check downloads.
 
 ### Updates
 
@@ -65,105 +70,44 @@ your install type, verifies it against the release's `SHA256SUMS`, installs it a
 - **Windows**: replaces the `.exe` in place (the old one is kept as `<exe>.old` and deleted on the next start).
 - **.deb**: runs `pkexec apt-get install` (asks for your password). If that fails, the error shows where the downloaded package is.
 - **tar.gz**: replaces the binary if its folder is writable, otherwise opens the release page.
-- **Flatpak**: no in-app updates (no check is made).
+- **Flatpak**: no in-app updates (no check is made); use `flatpak update` or GNOME Software.
+- **macOS**: no in-app updates yet; download new versions from Releases.
 
-Disable with `--no-update-check` or `FLUXSHARE_NO_UPDATE_CHECK=1`. Developers: debug builds accept
-`FLUXSHARE_FAKE_VERSION=0.1.0` to pretend to be older; `cargo test -p fluxshare -- --ignored update::`
-tests the real API and the tar.gz replace in a temp dir (network).
+Disable with `--no-update-check` or `FLUXSHARE_NO_UPDATE_CHECK=1`.
 
-## Build (Linux)
+### Uninstall
 
-Debian 13 packages:
+- **Windows / tar.gz / macOS**: delete the `fluxshare` file.
+- **.deb**: `sudo apt remove fluxshare`
+- **Flatpak**: `flatpak uninstall --user io.github.theofbonin.FluxShare` (and `flatpak remote-delete --user fluxshare` to drop the update source).
 
-```sh
-sudo apt install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang libfontconfig-dev libxkbcommon-dev libwayland-dev
-```
+To also remove your login and settings, delete the folder listed under [Privacy](#privacy-and-your-data).
 
-`webrtc-sys` needs clang ≥ 21 (Debian ships 19), so the build uses Chromium's own clang from
-`tools/clang/` (gitignored, ~70 MB). `.cargo/config.toml` already points `CXX` at it. Fetch it once:
+## Privacy and your data
 
-```sh
-mkdir -p tools/clang && curl -sSL https://commondatastorage.googleapis.com/chromium-browser-clang/Linux_x64/clang-llvmorg-23-init-10931-g20b6ec66-11.tar.xz | tar xJ -C tools/clang
-```
+- FluxShare talks only to Fluxer (login, servers, voice and streams) and to GitHub (update check and download).
+  No analytics or tracking.
+- Your password is sent only to Fluxer; it is never stored. *Log in with browser* avoids typing it in FluxShare at all.
+- Your login token and settings are stored on your computer in `~/.config/fluxshare/` (Flatpak:
+  `~/.var/app/io.github.theofbonin.FluxShare/config/fluxshare/`; Windows: `%APPDATA%\fluxshare\`).
+  Logging out deletes the token.
 
-Then:
+## macOS (preview)
 
-```sh
-cargo build --release -p fluxshare     # target/release/fluxshare
-```
+The macOS build is new and still being tested. It supports watching streams with audio and sharing a
+display or a single window; outgoing macOS shares are video only.
 
-Optional NVIDIA encoder (Linux): put just the CUDA headers in `~/.local/cuda/include` (or set
-`CUDA_HOME`) before building. It is loaded only while sharing with that encoder selected; without
-the headers the option is simply hidden. The same headers enable NVIDIA hardware decoding. See
-`crates/media/README.md`.
+The app is not signed by Apple. If macOS refuses to open it, run `xattr -d com.apple.quarantine fluxshare`
+in the unpacked folder once. When you share for the first time, allow *Screen & System Audio
+Recording* in System Settings if asked, then pick the display or window in FluxShare's list.
 
-## Run
-
-```sh
-target/release/fluxshare               # real backend (https://fluxer.com)
-target/release/fluxshare --mock        # fake data, no network
-target/release/fluxshare --mock-demo   # fake data, logged in and watching a test pattern
-FLUXSHARE_DEBUG=1 target/release/fluxshare   # debug logs on stderr
-```
-
-Login token and portal restore tokens live in `~/.config/fluxshare/` (Windows: `%APPDATA%\fluxshare\`).
-
-## macOS
-
-The experimental macOS build supports watching streams with audio and sharing a
-display or individual window. Outgoing macOS shares contain video only.
-
-On an Apple Silicon or Intel Mac, install stable Rust and Xcode 26.3 with the macOS 26 SDK, then build and run from the repository:
-
-```sh
-cargo build --locked --release -p fluxshare
-./target/release/fluxshare
-```
-
-When sharing for the first time, grant Screen & System Audio Recording permission
-in System Settings if macOS prompts for it. Then select the display or window
-from the FluxShare picker.
-
-The **macOS** GitHub Actions workflow builds both architectures and uploads separate
-tarballs. Extract the matching tarball and run `./fluxshare` from the extracted
-directory.
-
-## Windows
+## Windows notes
 
 Windows 10 2004 (build 19041) or newer; Windows 11 recommended (no yellow capture border).
 
-### Prerequisites
-
-1. **Rust** with the MSVC toolchain: install from <https://rustup.rs> (default host
-   `x86_64-pc-windows-msvc`).
-2. **Visual Studio 2022 Build Tools** (or Visual Studio), workload *Desktop development with C++*
-   (MSVC v143 + a Windows 11 SDK). `webrtc-sys` compiles its C++ glue with MSVC's `cl.exe`.
-   No LLVM/clang is needed on Windows (the clang ≥ 21 requirement is Linux-only).
-3. **Git**, and ~3 GB free disk (the first build downloads LiveKit's prebuilt libwebrtc for Windows).
-
-`.cargo/config.toml` already handles Windows: `CXX` (the Linux clang path) is overridden by
-`CXX_x86_64_pc_windows_msvc = "cl.exe"`, and `+crt-static` is set for the MSVC target because
-LiveKit's libwebrtc uses the static CRT (without it, linking fails with a `RuntimeLibrary` mismatch).
-If `cl.exe` is not found, build from the *x64 Native Tools Command Prompt for VS 2022*.
-
-### Build and run
-
-```powershell
-git clone <this repo> fluxshare
-cd fluxshare
-cargo build --release -p fluxshare        # target\release\fluxshare.exe
-target\release\fluxshare.exe
-$env:FLUXSHARE_DEBUG=1; cargo run -p fluxshare   # debug build: console window with logs
-```
-
-Release builds have no console window. Login token and settings live in `%APPDATA%\fluxshare\`.
-
-### What is different on Windows
-
 - **Picker**: Windows has no system picker, so FluxShare always shows its own list (screens for
-  *Share screen*, even if there is only one; windows for *Share window*) before capturing anything. Capture uses Windows.Graphics.Capture, with the cursor,
-  no yellow border (Windows 11), frames downscaled on the GPU to the stream size before readback.
-- **Window audio is automatic**: a window share captures the audio of that window's process tree
+  *Share screen*, windows for *Share window*) before capturing anything.
+- **Window audio is automatic**: a window share captures the audio of that window's app
   (browsers: the whole browser). "Choose share audio manually" in settings shows the app list.
   "All apps" captures everything except FluxShare itself. Screen shares send the audio of the one app
   playing besides chat apps like Discord; if several are playing, FluxShare asks. (Linux sends all
@@ -173,44 +117,27 @@ Release builds have no console window. Login token and settings live in `%APPDAT
   (that made games stutter); `FLUXSHARE_PRIORITY=1` turns on the official app's boost (process
   above normal + GPU scheduling priority high). `FLUXSHARE_NO_PRIORITY=1` disables everything.
 
-### Cross-checking from Linux (developers)
-
-`cargo check --target x86_64-pc-windows-msvc -p capture` works with just
-`rustup target add x86_64-pc-windows-msvc`. For `media`/the app (C/C++ build scripts), use
-[cargo-xwin](https://github.com/rust-cross/cargo-xwin): `cargo xwin build --target x86_64-pc-windows-msvc -p fluxshare`.
-
-## Releasing
-
-Bump `version` in `Cargo.toml`, commit (`Release X.Y.Z`), push master, then start the **Release**
-workflow (`.github/workflows/release.yml`): Actions tab → Release → *Run workflow*, or
-`gh workflow run release.yml` (pushing the tag `vX.Y.Z` starts it too). It builds Linux and Windows
-on GitHub, updates the Flatpak repo and creates the pre-release `vX.Y.Z` with generated notes (edit
-them afterwards). *What to build*:
-
-- `linux-windows` (default): no macOS, the fastest.
-- `all`: also macOS (arm64 + x86_64); those files are added to the release when they are ready.
-- `macos`: only macOS, added to the already published release of that version.
-
-Run it from another branch (`--ref BRANCH`) for a dry run: everything is built, nothing is published.
-The Flatpak signing key is the repository secret `FLATPAK_GPG_KEY`
-(`gpg --homedir ~/.config/fluxshare-release/gnupg --armor --export-secret-keys | gh secret set FLATPAK_GPG_KEY`).
-
-Locally instead: `packaging/build-release.sh` builds everything into `dist/` (Linux binary → tar.gz,
-.deb, Flatpak bundle; Windows .exe via `cargo xwin`), then upload with `gh release create vX.Y.Z dist/*`.
-
-It also publishes the Flatpak repo (`packaging/publish-flatpak-repo.sh`): the build is exported,
-signed, into an OSTree repo kept in `~/.cache/fluxshare-flatpak/site` (restored from `gh-pages` if
-missing; pruned to the last 3 builds, with static deltas), and that site is force-pushed as a single
-commit to `gh-pages`, served at <https://theofbonin.github.io/fluxshare/>. The signing key lives in
-`~/.config/fluxshare-release/gnupg` (no passphrase, never committed — back it up; losing it means
-users must re-add the repo). `NO_PUSH=1` skips the push; run the script alone to republish a binary:
-`packaging/publish-flatpak-repo.sh [BINARY] [BUNDLE_OUT]`.
-
 ## Known limitations
 
-- Linux tested on GNOME/Wayland. Windows support is new and not yet tested on real hardware.
+- Tested on Linux (GNOME/Wayland) and Windows. Other Linux desktops should work but are less tested; macOS is a preview.
 - Publishes VP8 or H.264 (NVIDIA hardware encoding on Linux only); watches VP8/H.264 streams.
 - Channels pinned to P2P calls are not supported (shown as "P2P, unsupported").
 - Window shares on Linux: the portal does not say which app owns the window, so the audio app is guessed (or picked manually).
 - Quality presets above 720p30 are not checked against your Fluxer plan (official clients cap free accounts at 720p30).
 - Watching one stream at a time; no microphone/voice chat (you join muted).
+
+## Reporting bugs
+
+Open an [issue](https://github.com/theofbonin/fluxshare/issues) with your system, FluxShare version
+and what happened. Logs help: run with `FLUXSHARE_DEBUG=1` (Linux/macOS: `FLUXSHARE_DEBUG=1 fluxshare`
+in a terminal; Windows: debug logs need a debug build, see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+## Contributing
+
+Building from source, checks, translations and releases: [CONTRIBUTING.md](CONTRIBUTING.md).
+How the code is organized: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## License
+
+[GNU AGPL-3.0-or-later](LICENSE). Parts of the capture code are adapted from the official Fluxer app
+(also AGPL). `vendor/webrtc-sys` is a patched copy of LiveKit's `webrtc-sys` (Apache-2.0, see its `NOTICE.md`).

@@ -1,7 +1,7 @@
 # Windows performance & resource review
 
 Status: review only, 2026-11-28. Nothing was run on Windows; findings come from reading the code,
-Microsoft docs and the official app (`/data/fluxer/fluxer_desktop`). Scope:
+Microsoft docs and the official app (`fluxer_desktop` in <https://github.com/fluxerapp/fluxer>). Scope:
 `crates/capture/src/windows/*`, the Windows half of `crates/media/src/playback.rs`, and the
 `cfg(windows)` parts of `app/src/real.rs` (picker, priority).
 

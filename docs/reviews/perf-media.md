@@ -241,7 +241,7 @@ This system runs THP in `always` mode.
 ### 9. VAAPI is compiled in, and probed at startup. LOW impact (unverified), information
 
 - **Where**: webrtc-sys `build.rs:203-213`. It compiles VAAPI H.264 whenever `libva` headers exist
-  at build time, which they do on this machine.
+  at build time, which they do on the test machine.
 - **What happens**: `VideoEncoderFactory` calls `VAAPIVideoEncoderFactory::IsSupported()`
   (`vaapi_encoder_factory.cpp:40-66`), which opens a VA display when the factory is created.
   - On this NVIDIA machine, only `libva`/`libva-drm`/`libdrm` get mapped (no driver loads).

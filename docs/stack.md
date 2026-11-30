@@ -46,7 +46,7 @@ pipewire crates was read directly (not just docs).
   `https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-linux-x64-release.zip`
   (**~156 MB zip**) once into a shared `scratch` dir (outside `target/`, survives `cargo clean`).
 - Override with `LK_CUSTOM_WEBRTC=/path/to/webrtc` (self-built; building libwebrtc from source needs
-  tens of GB and lots of RAM — do **not** do that on this machine).
+  tens of GB and lots of RAM — do **not** do that on the test machine).
 - Prebuilt is built with Chromium's hermetic libc++ (`use_custom_libcxx=true`), `rtc_use_h264=true`
   (OpenH264 + ffmpeg decoder, symbols prefixed `LK_`), `enable_libaom=true`, `rtc_use_pipewire=true`.
 - The C++ glue (`webrtcsys-cxx`) is compiled locally with `cc` — this is the heaviest part of a build
@@ -54,7 +54,7 @@ pipewire crates was read directly (not just docs).
 
 ### Debian build deps (webrtc-sys + livekit)
 
-Checked with `dpkg-query` on this machine:
+Checked with `dpkg-query` on the test machine:
 
 ```
 # already installed: build-essential clang pkg-config libglib2.0-dev libx11-dev libxext-dev libgl-dev
@@ -224,7 +224,7 @@ anyway).
 
 ## 2. Linux Wayland capture (ashpd + pipewire-rs)
 
-### Debian packages (currently missing on this machine)
+### Debian packages (currently missing on the test machine)
 
 ```
 sudo apt install libpipewire-0.3-dev libspa-0.2-dev libclang-dev
@@ -375,7 +375,7 @@ License is AGPL-3.0-or-later → FluxShare must be AGPL-compatible if code is co
 Requirements: login form, server list, channel list, share button, **plus a video view for watched
 shares**, low idle RAM, Wayland + Windows.
 
-Measured on this machine (release, `opt-level="s"`, thin LTO, stripped; tiny window with a text
+Measured on the test machine (release, `opt-level="s"`, thin LTO, stripped; tiny window with a text
 input, 2-item list and a button; idle after 6 s; GNOME Wayland, NVIDIA 595; test projects in the
 session scratchpad):
 

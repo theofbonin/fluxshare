@@ -28,7 +28,7 @@ PipeWire 1.4.2, NVIDIA RTX 4070, driver 595.112.07, kernel 6.12, render node rep
    later. Our readback usually loses the race, but not always. That fits "sometimes".
 5. Other apps: Chromium/Electron (libwebrtc PipeWire capturer: EGL import + readback, no
    `SyncTimeline` as far as we know), so Fluxer desktop, Discord and browsers all hit the same race.
-   OBS ≥ 31.1 has explicit sync. This explains "all apps on this machine".
+   OBS ≥ 31.1 has explicit sync. This explains "all apps on the test machine".
 
 SHM buffers (`FLUXSHARE_NO_DMABUF=1`) are not affected: mutter reads them back itself
 (synchronously). That costs gnome-shell main-thread CPU, which is why we use DMA-BUF.

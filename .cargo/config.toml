@@ -2,7 +2,7 @@
 jobs = 6
 
 [env]
-# Linux: webrtc-sys needs clang >= 21 (Chromium's clang in tools/clang, see README).
+# Linux: webrtc-sys needs clang >= 21 (Chromium's clang in tools/clang, see CONTRIBUTING.md).
 CXX = { value = "tools/clang/bin/clang++", relative = true }
 # Windows: webrtc-sys builds with MSVC; the target-specific variable wins over CXX above.
 # (cargo-xwin sets its own value, which takes precedence over this file.)

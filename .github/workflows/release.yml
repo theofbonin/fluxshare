@@ -1,6 +1,6 @@
 name: Release
 
-# Builds and publishes the release of the version in Cargo.toml (see README, "Releasing").
+# Builds and publishes the release of the version in Cargo.toml (see CONTRIBUTING.md, "Releasing").
 # Start it from the Actions tab / `gh workflow run release.yml`, or by pushing the tag vX.Y.Z.
 # Started from a branch other than master it only builds (nothing is published): a dry run.
 on:

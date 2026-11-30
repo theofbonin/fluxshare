@@ -5,7 +5,7 @@ ScreenCast portal hands us a PipeWire node, not a PID. Before this change we gue
 app playing → that app, else all apps except us") or let the user pick from a list of bare
 process names ("pw-play", "Brave").
 
-Tested on this machine (Debian 13): gnome-shell 48.7, mutter 48.7, xdg-desktop-portal 1.20.3,
+Tested on the test machine (Debian 13): gnome-shell 48.7, mutter 48.7, xdg-desktop-portal 1.20.3,
 xdg-desktop-portal-gnome 48.0, PipeWire 1.4.2, WirePlumber 0.5.8. FluxShare is not sandboxed.
 
 ## Summary
@@ -51,7 +51,7 @@ inside `('GNOME', u 1, v (x created, x last_used, a(uuv) streams))`
 (`serialize_screen_cast_streams_as_restore_data`,
 <https://gitlab.gnome.org/GNOME/xdg-desktop-portal-gnome/-/blob/48.0/src/screencast.c>).
 `org.freedesktop.impl.portal.PermissionStore.Lookup("screencast", token)` works for any host
-app on the session bus. Real entries on this machine:
+app on the session bus. Real entries on the test machine:
 
     ('com.t3tools.T3Code.desktop', 'No project / Rust Fluxer Screen Share Feasibility')
     ('example-launcher.desktop', 'Example Launcher')

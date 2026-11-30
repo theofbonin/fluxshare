@@ -4,11 +4,11 @@ Scope: everything a native client needs to log in, list guilds and voice channel
 channel and mark itself as screen sharing. **LiveKit media (connecting with the grant, publishing
 the track) is not covered here.**
 
-Conventions:
-- `DOCS/` = `/data/fluxer/fluxer_docs/src/content/docs/`
-- `GW/` = `/data/fluxer/fluxer_gateway/src/fluxer_gateway/`
-- `API/` = `/data/fluxer/fluxer_api/src/api/`
-- `APP/` = `/data/fluxer/fluxer_app/src/`
+Conventions (paths are relative to the Fluxer monorepo, <https://github.com/fluxerapp/fluxer>):
+- `DOCS/` = `fluxer_docs/src/content/docs/`
+- `GW/` = `fluxer_gateway/src/fluxer_gateway/`
+- `API/` = `fluxer_api/src/api/`
+- `APP/` = `fluxer_app/src/`
 - "Live" means checked against the production service on 2026-11-28.
 - Snowflakes are always **decimal strings** in JSON (`DOCS/gateway/overview.md` "Framing").
 
@@ -20,13 +20,13 @@ Conventions:
 (`DOCS/http-api/instance.mdx` "Get instance discovery").
 
 The official client tries these URLs in order and uses the first one that answers
-(`/data/fluxer/packages/instance_bootstrap/src/Discovery.ts:275-279`):
+(`packages/instance_bootstrap/src/Discovery.ts:275-279`):
 1. `{origin}/.well-known/fluxer`
 2. `{origin}{user-supplied path}/.well-known/fluxer`
 3. `{origin}/api/.well-known/fluxer`
 
 **Default for the official service: `https://fluxer.com`**
-(`/data/fluxer/packages/instance_bootstrap/src/OfficialInstance.ts:11-15`).
+(`packages/instance_bootstrap/src/OfficialInstance.ts:11-15`).
 
 Live response from `https://fluxer.com/.well-known/fluxer`, trimmed:
 ```json
@@ -160,7 +160,7 @@ contain `totp`, `webauthn` or `backup_codes`, and live `phone_verification_enabl
 ### 2.4 Captcha: ALTCHA proof-of-work, solvable natively without any user interaction
 
 Sources: `DOCS/topics/captcha.md`; `API/middleware/CaptchaMiddleware.ts`;
-`/data/fluxer/fluxer_api/pkgs/captcha/src/providers/AltchaProvider.ts`;
+`fluxer_api/pkgs/captcha/src/providers/AltchaProvider.ts`;
 `altcha-lib@2.8.0` `dist/esm/v2/pow.js` (`solveChallenge`, `PasswordBuffer`);
 `APP/features/auth/altcha/AltchaSolver.ts`.
 
@@ -188,7 +188,7 @@ for counter in 0..:
 ```
   The server picks the target counter in `[max_counter/2, max_counter]`. Defaults are
   `max_counter=1000` and `cost=5000`; allowed ranges are `cost` 1000-20000 and `max_counter` 100-20000
-  (`/data/fluxer/packages/schema/src/domains/admin/CaptchaSchemas.ts:7-36`).
+  (`packages/schema/src/domains/admin/CaptchaSchemas.ts:7-36`).
   The cost can double up to 6 times under heavy use.
   **I verified this against the live challenge above: counter 722 matched in 0.57 s single-threaded (Python hashlib).**
 - **Token:** `X-Captcha-Token: base64(JSON)` using standard base64, at most 4096 characters:

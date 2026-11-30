@@ -3,13 +3,13 @@
 Status: research, 2026-11-28. Machine: Debian 13, GNOME Wayland (mutter), RTX 4070 proprietary
 driver, 2560x1440@120 + 1920x1080@60.
 
-Paths: `D/` = `/data/fluxer/fluxer_desktop`, `A/` = `/data/fluxer/fluxer_app/src/features/voice`,
+Paths (relative to the Fluxer monorepo, <https://github.com/fluxerapp/fluxer>, and the local cargo registry): `D/` = `fluxer_desktop`, `A/` = `fluxer_app/src/features/voice`,
 `R/` = `~/.cargo/registry/src/index.crates.io-*/`, `LW/` = the prebuilt libwebrtc that
 webrtc-sys downloaded (`target/*/build/scratch-*/out/livekit_webrtc/livekit/linux-x64-release-webrtc-a545de4/linux-x64-release/`).
 
 ## TL;DR
 
-- On this machine the official app does **no hardware encoding** and has **no special capture
+- On the test machine the official app does **no hardware encoding** and has **no special capture
   code**. It uses stock Chromium: the PipeWire screen capturer inside libwebrtc and **software
   VP9** (SVC L1T3) at 1080p30 by default.
 - It is smooth because Chromium's capturer asks mutter for **DMA-BUF** buffers. Mutter then only

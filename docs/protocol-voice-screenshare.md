@@ -1,7 +1,7 @@
 # Fluxer voice and screen share protocol (from VOICE_SERVER_UPDATE onwards)
 
 Scope: everything after the gateway hands us a voice grant. That means connecting to LiveKit, E2EE, publishing and watching screen shares (video plus app audio), the extra data-channel protocols, P2P mesh, and the desktop native helpers.
-Source tree: `/data/fluxer` (all paths below are relative to it unless absolute). LiveKit Rust SDK versions checked: `livekit 0.12.1`, `libwebrtc 0.4.2`, `webrtc-sys 0.3.55`, `livekit-signaling 0.3.0` (crates.io, Nov 2026).
+Source tree: the Fluxer monorepo, <https://github.com/fluxerapp/fluxer> (all paths below are relative to it). LiveKit Rust SDK versions checked: `livekit 0.12.1`, `libwebrtc 0.4.2`, `webrtc-sys 0.3.55`, `livekit-signaling 0.3.0` (crates.io, Nov 2026).
 
 > TL;DR: Fluxer runs a **plain LiveKit server** (docs: `fluxer_docs/src/content/docs/operator/voice-servers.mdx`, `livekit/livekit-server:v1.12.0`) and a **vendored livekit-client 2.22.3** with **no signalling or protocol changes**. An unmodified LiveKit Rust SDK can join, publish and subscribe. Interop depends on matching:
 > - E2EE settings (string key, PBKDF2, shared key, legacy `e2ee` field, so no data-channel encryption)

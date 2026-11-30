@@ -1,12 +1,12 @@
 # Performance review: app + fluxer-api
 
 Scope: `app/` (src, ui, build.rs, Cargo.toml), `crates/fluxer-api`, workspace release profile.
-Read-only review, 2026-11-28. Line numbers are from the tree at review time. Other people were
-editing `real.rs`/`ui.rs` during the review, so numbers may be a little off.
+Read-only review, 2026-11-28. Line numbers are from the tree at review time. Files were being
+edited (`real.rs`/`ui.rs`) during the review, so numbers may be a little off.
 
 ## Measurements (Linux, Wayland/GNOME, 16 cores, `target/release/fluxshare`)
 
-Sampled from `/proc` (no perf on this machine). Wakeups = voluntary context switches over the window.
+Sampled from `/proc` (no perf on the test machine). Wakeups = voluntary context switches over the window.
 
 | Scenario | RSS | Anon | Binary file pages | softbuffer shm | CPU | Wakeups |
 |---|---|---|---|---|---|---|

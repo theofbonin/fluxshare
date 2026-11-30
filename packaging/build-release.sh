@@ -23,7 +23,7 @@ fi
 # tar.gz
 T=$(mktemp -d)
 mkdir -p "$T/fluxshare-$VERSION"
-cp "$BIN" README.md "$T/fluxshare-$VERSION/"
+cp "$BIN" README.md LICENSE "$T/fluxshare-$VERSION/"
 cp "$PKG/$APP_ID.desktop" "$PKG/$APP_ID.svg" "$T/fluxshare-$VERSION/"
 tar -C "$T" -czf "$DIST/fluxshare-$VERSION-linux-x64.tar.gz" "fluxshare-$VERSION"
 rm -rf "$T"
@@ -33,6 +33,7 @@ D=$(mktemp -d)
 install -Dm755 "$BIN" "$D/usr/bin/fluxshare"
 install -Dm644 "$PKG/$APP_ID.desktop" "$D/usr/share/applications/$APP_ID.desktop"
 install -Dm644 "$PKG/$APP_ID.svg" "$D/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
+install -Dm644 LICENSE "$D/usr/share/doc/fluxshare/copyright"
 mkdir -p "$D/DEBIAN"
 cat > "$D/DEBIAN/control" <<EOF
 Package: fluxshare

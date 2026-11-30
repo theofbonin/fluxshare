@@ -1,25 +1,38 @@
 # FluxShare architecture
 
-Minimal native Fluxer client: log in, pick server + voice channel, share screen/window (with app audio),
-watch others' streams. Linux (GNOME Wayland) first, Windows later. Goal: lowest possible memory.
+FluxShare is a small native Fluxer client: log in, pick a server and voice channel, share a screen or
+window (with app audio), watch other people's streams. It runs on Linux, Windows and (preview) macOS.
+The main goal is the lowest possible memory use.
 
-Specs (read the parts relevant to you):
-- docs/protocol-auth-gateway.md   — discovery, login, gateway, voice join, self_stream, viewer_stream_keys
-- docs/protocol-voice-screenshare.md — LiveKit connect, E2EE, publish/subscribe, codec negotiation, audio
-- docs/stack.md                   — crates, versions, capture, GUI, memory notes
+## Code map
 
-Decisions already made (do not revisit):
-- Workspace with 4 members. Crates do NOT depend on each other except `app`, which glues them.
-- tokio runtime. Errors: anyhow. Logging: tracing.
-- LiveKit Rust SDK `livekit` 0.12.x, features native + rustls. E2EE: shared key = raw UTF-8 bytes of `e2ee_key`,
-  ratchet window 0, failure tolerance -1, legacy `e2ee` option (not data-channel encryption).
-- Publish VP8 (H.264 if NVENC works). Never AV1/VP9. Screen audio: Opus stereo 128 kbps.
-- P2P mesh calls: unsupported in v1 (report a clear error).
-- GUI: slint, software renderer (app crate, built last).
-- Shared cargo target dir; builds serialize via cargo's lock. Machine has ~5 GB free RAM: never run more
-  than one heavy build at a time, `.cargo/config.toml` sets jobs=6.
+A Cargo workspace with four members. The three crates do not depend on each other; only `app` glues
+them together.
 
-## Interfaces (public API each crate must expose — names may be refined, keep the shape)
+| Path | What it does |
+|---|---|
+| `crates/fluxer-api` | Fluxer instance discovery, login (browser, password + ALTCHA, MFA), token storage, gateway. |
+| `crates/media` | LiveKit side: join the voice room, E2EE, publish a share, watch streams, play their audio. |
+| `crates/capture` | Screen/window capture and per-app audio capture (PipeWire + portal on Linux, Windows.Graphics.Capture + process loopback on Windows, ScreenCaptureKit on macOS). |
+| `app` | Slint UI (`app/ui/`), the real backend (`real.rs`), a fake backend for `--mock` (`mock.rs`), translations, updater. |
+| `vendor/webrtc-sys` | Patched `webrtc-sys` with lazy NVENC and opt-in hardware decoding (see `crates/media/README.md`). |
+
+Each crate has a README with its build notes and how it differs from the original interface sketch
+below. Protocol specs and research notes are in [`docs/`](docs/README.md).
+
+## Design decisions
+
+- tokio runtime; errors with `anyhow`; logging with `tracing`.
+- LiveKit Rust SDK (`livekit` 0.12.x, native + rustls). E2EE: shared key = raw UTF-8 bytes of
+  `e2ee_key`, ratchet window 0, failure tolerance -1, legacy `e2ee` option (not data-channel encryption).
+- Publish VP8, or H.264 when a hardware encoder works. Never AV1/VP9. Screen audio: Opus stereo 128 kbps.
+- Calls pinned to P2P (no SFU) are not supported; the user gets a clear error.
+- GUI: Slint with the software renderer (much less memory than GPU renderers).
+- libwebrtc builds are slow and memory-hungry: run one heavy build at a time (`.cargo/config.toml` limits jobs).
+
+## Original interface sketch
+
+The shape each crate was built to (names were refined since; see each crate's README).
 
 ### crates/fluxer-api
 ```rust
@@ -81,7 +94,7 @@ pub enum CallEvent { StreamStarted { identity }, StreamEnded { identity }, Disco
 ```
 Also: the codec-negotiation data message from the spec (announce VP8/H.264 decode only).
 
-### crates/capture  (Linux now, `#[cfg(windows)]` stubs for later)
+### crates/capture
 ```rust
 pub enum SourceKind { Screen, Window }
 pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Capture>; // xdg portal ScreenCast via ashpd
