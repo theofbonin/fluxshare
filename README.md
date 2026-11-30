@@ -181,9 +181,22 @@ Release builds have no console window. Login token and settings live in `%APPDAT
 
 ## Releasing
 
-`packaging/build-release.sh` builds everything into `dist/` (Linux binary → tar.gz, .deb, Flatpak
-bundle; Windows .exe via `cargo xwin`), then upload with
-`gh release create vX.Y.Z dist/*`.
+Bump `version` in `Cargo.toml`, commit (`Release X.Y.Z`), push master, then start the **Release**
+workflow (`.github/workflows/release.yml`): Actions tab → Release → *Run workflow*, or
+`gh workflow run release.yml` (pushing the tag `vX.Y.Z` starts it too). It builds Linux and Windows
+on GitHub, updates the Flatpak repo and creates the pre-release `vX.Y.Z` with generated notes (edit
+them afterwards). *What to build*:
+
+- `linux-windows` (default): no macOS, the fastest.
+- `all`: also macOS (arm64 + x86_64); those files are added to the release when they are ready.
+- `macos`: only macOS, added to the already published release of that version.
+
+Run it from another branch (`--ref BRANCH`) for a dry run: everything is built, nothing is published.
+The Flatpak signing key is the repository secret `FLATPAK_GPG_KEY`
+(`gpg --homedir ~/.config/fluxshare-release/gnupg --armor --export-secret-keys | gh secret set FLATPAK_GPG_KEY`).
+
+Locally instead: `packaging/build-release.sh` builds everything into `dist/` (Linux binary → tar.gz,
+.deb, Flatpak bundle; Windows .exe via `cargo xwin`), then upload with `gh release create vX.Y.Z dist/*`.
 
 It also publishes the Flatpak repo (`packaging/publish-flatpak-repo.sh`): the build is exported,
 signed, into an OSTree repo kept in `~/.cache/fluxshare-flatpak/site` (restored from `gh-pages` if

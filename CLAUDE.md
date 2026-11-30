@@ -30,5 +30,7 @@ Every user-visible string must exist in **English (source/fallback) and Brazilia
 - Windows check from Linux: `cargo xwin check --target x86_64-pc-windows-msvc -p fluxshare` (also `cargo xwin clippy`).
 - **Never `cargo clean`** (rebuilding libwebrtc/LTO takes a long time); run one cargo build at a time.
 - Verify: `cargo build -p fluxshare`, `cargo clippy -p fluxshare --all-targets`, `cargo test -p fluxshare`, plus the xwin check.
-- Release: `packaging/build-release.sh` (Linux tar.gz/.deb/Flatpak + Windows .exe into `dist/`, publishes the Flatpak repo).
+- Release: bump the version, push master, `gh workflow run release.yml` (GitHub builds Linux + Windows, publishes the
+  Flatpak repo and the release; `-f platforms=all` adds macOS; see README, "Releasing"). Local fallback:
+  `packaging/build-release.sh` (Linux tar.gz/.deb/Flatpak + Windows .exe into `dist/`, publishes the Flatpak repo).
 - Try the UI without network: `target/release/fluxshare --mock` / `--mock-demo`.

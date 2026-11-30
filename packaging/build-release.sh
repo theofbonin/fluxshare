@@ -12,11 +12,13 @@ DIST=dist
 rm -rf "$DIST" && mkdir -p "$DIST"
 
 cargo build --release -p fluxshare
-cargo xwin build --release --target x86_64-pc-windows-msvc -p fluxshare
 BIN=target/release/fluxshare
 
-# Windows
-cp target/x86_64-pc-windows-msvc/release/fluxshare.exe "$DIST/fluxshare-$VERSION-windows-x64.exe"
+# Windows (SKIP_WINDOWS=1: the release workflow builds the .exe on a Windows machine instead)
+if [ "${SKIP_WINDOWS:-0}" != 1 ]; then
+  cargo xwin build --release --target x86_64-pc-windows-msvc -p fluxshare
+  cp target/x86_64-pc-windows-msvc/release/fluxshare.exe "$DIST/fluxshare-$VERSION-windows-x64.exe"
+fi
 
 # tar.gz
 T=$(mktemp -d)

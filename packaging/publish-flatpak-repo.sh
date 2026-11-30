@@ -45,7 +45,8 @@ install -Dm644 "$PKG/$APP_ID.svg" "$F/app/files/share/icons/hicolor/scalable/app
 flatpak build-finish "$F/app" --command=fluxshare \
   --share=network --share=ipc --socket=wayland --socket=fallback-x11 --socket=pulseaudio \
   --device=dri --filesystem=xdg-run/pipewire-0 >/dev/null
-flatpak build-export "${SIGN[@]}" "$SITE/repo" "$F/app" stable >/dev/null
+# CI containers cannot create a bubblewrap sandbox (build-export uses one to validate the icon).
+flatpak build-export ${CI:+--disable-sandbox} "${SIGN[@]}" "$SITE/repo" "$F/app" stable >/dev/null
 flatpak build-update-repo "${SIGN[@]}" --title=FluxShare --default-branch=stable \
   --generate-static-deltas --prune --prune-depth=3 "$SITE/repo" >/dev/null
 

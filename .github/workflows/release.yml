@@ -1,0 +1,214 @@
+name: Release
+
+# Builds and publishes the release of the version in Cargo.toml (see README, "Releasing").
+# Start it from the Actions tab / `gh workflow run release.yml`, or by pushing the tag vX.Y.Z.
+# Started from a branch other than master it only builds (nothing is published): a dry run.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: What to build
+        type: choice
+        default: linux-windows
+        options:
+          - linux-windows
+          - all            # also macOS; its files are added to the release when they are ready
+          - macos          # only macOS, added to the already published release of this version
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORMS: ${{ inputs.platforms }}
+          PUBLISH: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "v$v" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $v in Cargo.toml"; exit 1
+          fi
+          [ "$PUBLISH" = true ] || exit 0
+          released=0; gh release view "v$v" >/dev/null 2>&1 && released=1
+          if [[ $PLATFORMS == macos && $released == 0 ]]; then
+            echo "::error::v$v is not released yet: nothing to add the macOS builds to"; exit 1
+          fi
+          if [[ $PLATFORMS != macos && $released == 1 ]]; then
+            echo "::error::v$v is already released: bump the version in Cargo.toml"; exit 1
+          fi
+
+  linux:
+    needs: check
+    if: inputs.platforms != 'macos'
+    runs-on: ubuntu-24.04
+    container: debian:13 # same system as the local release builds (glibc, PipeWire)
+    permissions:
+      contents: write # pushes the Flatpak repo to gh-pages
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
+    steps:
+      - name: Install git
+        run: apt-get update && apt-get install -y ca-certificates git
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          apt-get install -y curl gnupg build-essential pkg-config xz-utils libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang libglib2.0-dev libfontconfig-dev libxkbcommon-dev libwayland-dev flatpak
+          curl --fail --silent --show-error --location https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          mkdir -p tools/clang
+          curl --fail --silent --show-error --location --retry 3 https://commondatastorage.googleapis.com/chromium-browser-clang/Linux_x64/clang-llvmorg-23-init-10931-g20b6ec66-11.tar.xz | tar -xJ -C tools/clang
+          flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak --user install --noninteractive flathub org.freedesktop.Platform//26.08
+      - uses: Swatinem/rust-cache@v2
+      - name: Import the Flatpak signing key
+        env:
+          FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+        run: |
+          export GNUPGHOME="$HOME/.config/fluxshare-release/gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          gpg --batch --import <<<"$FLATPAK_GPG_KEY"
+      - name: Package (tar.gz, .deb, Flatpak) and publish the Flatpak repo
+        env:
+          SKIP_WINDOWS: '1' # built natively by the windows job
+          NO_PUSH: ${{ needs.check.outputs.publish == 'true' && '0' || '1' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          packaging/build-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/*.flatpak
+          if-no-files-found: error
+
+  windows:
+    needs: check
+    if: inputs.platforms != 'macos'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        run: rustup update stable --no-self-update && rustup default stable
+        shell: bash
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ tools not found' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          cargo build --locked --release -p fluxshare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/fluxshare.exe "dist/fluxshare-${{ needs.check.outputs.version }}-windows-x64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [check, linux, windows]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.check.outputs.version }}
+        run: |
+          cd dist
+          ls -la
+          sha256sum * > SHA256SUMS
+          gh release create "$TAG" * --target "$GITHUB_SHA" --title "$TAG" --prerelease --generate-notes
+
+  macos:
+    needs: check
+    if: inputs.platforms == 'all' || inputs.platforms == 'macos'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      # apple-metal's Swift bridge references Metal APIs from the macOS 26 SDK.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package
+        run: |
+          cargo build --locked --release -p fluxshare
+          mkdir -p dist
+          tar -czf "dist/fluxshare-${{ needs.check.outputs.version }}-macos-${{ matrix.arch }}.tar.gz" -C target/release fluxshare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # Adds the macOS builds to the release once it exists, so they never delay Linux and Windows.
+  publish-macos:
+    needs: [check, macos, publish]
+    if: always() && needs.check.outputs.publish == 'true' && needs.macos.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-macos-*
+          merge-multiple: true
+          path: dist
+      - name: Add the macOS builds to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.check.outputs.version }}
+        run: |
+          cd dist
+          gh release download "$TAG" --pattern SHA256SUMS --output all.sums
+          { grep -v -- '-macos-' all.sums || true; sha256sum *.tar.gz; } > SHA256SUMS
+          rm all.sums
+          gh release upload "$TAG" * --clobber
