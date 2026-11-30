@@ -275,3 +275,21 @@ msgstr "Conectando ao canal de voz…"
 
 msgid "Waiting for the voice connection."
 msgstr "Aguardando a conexão de voz."
+
+msgid "How it works"
+msgstr "Como funciona"
+
+msgid "FluxShare is a lightweight app for screen sharing on Fluxer. Everything else, like managing your community, is done in the official Fluxer app or website."
+msgstr "O FluxShare é um app leve para compartilhar tela no Fluxer. Todo o resto, como gerenciar sua comunidade, é feito no app oficial ou no site do Fluxer."
+
+msgid "1. Create a Fluxer account in your browser and log in there."
+msgstr "1. Crie uma conta Fluxer no navegador e entre nela."
+
+msgid "2. On Fluxer, click + to create a community or join one."
+msgstr "2. No Fluxer, clique em + para criar uma comunidade ou entrar em uma."
+
+msgid "3. Log in here. Your community will be waiting, ready to stream."
+msgstr "3. Entre aqui. Sua comunidade já vai aparecer, pronta para transmitir."
+
+msgid "Got it"
+msgstr "Entendi"

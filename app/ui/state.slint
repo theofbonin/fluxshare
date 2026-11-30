@@ -79,6 +79,9 @@ export global UiState {
     in-out property <string> update-version;       // newer release, "" = none
     in-out property <string> update-status;        // progress while installing, "" = idle
 
+    in-out property <bool> guide-open;             // "How it works" on the login screen (open on first launch)
+    callback guide-seen();                         // guide dismissed: don't open it by itself again
+
     callback browser-login();
     callback open-web-app();                       // opens Fluxer in the browser
     callback create-account();                     // opens the sign-up page in the browser

@@ -48,6 +48,10 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         open_url("https://fluxer.com/register");
         None
     });
+    on!(on_guide_seen, (), |_app, _s| {
+        crate::real::save_guide_seen();
+        None
+    });
     on!(on_cancel_login, (), |app, s| {
         s.set_login_stage(LoginStage::Start);
         s.set_login_busy(false);
@@ -682,5 +686,11 @@ mod tests {
         s.set_logged_in(false);
         s.set_connecting(true);
         render(&format!("{target}/ui-connecting{sfx}.png"));
+
+        // Login screen and its "How it works" guide (target/ui-login.png, ui-guide.png).
+        s.set_connecting(false);
+        render(&format!("{target}/ui-login{sfx}.png"));
+        s.set_guide_open(true);
+        render(&format!("{target}/ui-guide{sfx}.png"));
     }
 }

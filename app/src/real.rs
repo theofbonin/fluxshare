@@ -1558,6 +1558,7 @@ const PREVIEW: &str = "preview";
 const STREAM_VOLUME: &str = "volume.";
 const ENCODER: &str = "encoder";
 const LANGUAGE: &str = "language";
+const GUIDE_SEEN: &str = "guide_seen";
 const LANGUAGES: [&str; 3] = ["system", "en", "pt"];
 
 /// UI language setting: index in [`LANGUAGES`] (default: system).
@@ -1567,6 +1568,15 @@ pub fn language_setting() -> i32 {
 
 pub fn save_language(i: i32) {
     save_setting_value(LANGUAGE, LANGUAGES.get(i as usize).unwrap_or(&LANGUAGES[0]));
+}
+
+/// Whether the "How it works" guide on the login screen was dismissed (it opens by itself until then).
+pub fn guide_seen() -> bool {
+    setting(GUIDE_SEEN)
+}
+
+pub fn save_guide_seen() {
+    save_setting(GUIDE_SEEN, true);
 }
 
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]

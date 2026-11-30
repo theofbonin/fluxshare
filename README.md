@@ -15,6 +15,35 @@ fallback to software decoding. See `docs/gpu-decoding.md`.
 
 Language: English or Brazilian Portuguese, following the system language; change it in Settings.
 
+## Getting started
+
+FluxShare is a lightweight app made for one thing: sharing your screen (and watching streams) on
+[Fluxer](https://fluxer.com). Everything else, like creating an account, creating or joining a
+community, or changing its settings, is done in the official Fluxer app or website.
+
+**1. Create a Fluxer account in your browser.** Go to [fluxer.com/register](https://fluxer.com/register)
+(or click *Create account* in FluxShare), choose *Register an account*, fill in the form and log in.
+
+![Fluxer start page](docs/tutorial/2-fluxer-welcome.png)
+![Fluxer sign-up form](docs/tutorial/3-fluxer-register.png)
+
+**2. Create or join a community.** In Fluxer, click the **+** on the left, then choose
+*Create community* to make your own or *Join community* to enter one you were invited to.
+
+![The + button in Fluxer](docs/tutorial/4-fluxer-plus.png)
+![Create or join a community](docs/tutorial/5-fluxer-add-community.png)
+
+**3. Log in to FluxShare with the same account.** Your community is already there (FluxShare calls
+it a server), ready to stream: pick a voice channel, then *Share screen* or *Share window*. To watch
+someone, click a member marked as live.
+
+![FluxShare login screen](docs/tutorial/6-login.png)
+![FluxShare while sharing and watching](docs/ui.png)
+
+The app shows a short version of these steps the first time you open it (*How it works* on the login screen).
+
+![FluxShare's "How it works" guide](docs/tutorial/1-guide.png)
+
 ## Install
 
 Download from [Releases](https://github.com/theofbonin/fluxshare/releases):
