@@ -80,14 +80,14 @@ Release builds have no console window.
 
 ## Build (macOS)
 
-On an Apple Silicon or Intel Mac, install stable Rust and Xcode 26.3 with the macOS 26 SDK, then:
+On an Apple Silicon Mac, install stable Rust and Xcode 26.3 with the macOS 26 SDK, then:
 
 ```sh
 cargo build --locked --release -p fluxshare
 ./target/release/fluxshare
 ```
 
-The **macOS** GitHub Actions workflow builds both architectures and uploads separate tarballs.
+The **macOS** GitHub Actions workflow builds an Apple Silicon tarball containing `FluxShare.app`.
 
 ## Checks
 
@@ -126,7 +126,7 @@ on GitHub, updates the Flatpak repo and creates the pre-release `vX.Y.Z` with ge
 them afterwards). *What to build*:
 
 - `linux-windows` (default): no macOS, the fastest.
-- `all`: also macOS (arm64 + x86_64); those files are added to the release when they are ready.
+- `all`: also macOS (arm64); those files are added to the release when they are ready.
 - `macos`: only macOS, added to the already published release of that version.
 
 Run it from another branch (`--ref BRANCH`) for a dry run: everything is built, nothing is published.

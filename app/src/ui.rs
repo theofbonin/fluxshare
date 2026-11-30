@@ -13,6 +13,8 @@ slint::include_modules!();
 
 pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     let s = app.global::<UiState>();
+    s.set_app_version(env!("CARGO_PKG_VERSION").into());
+    s.on_open_patch_release(|| open_url(&crate::update::installed_release_url()));
     crate::appearance::install(&s, app.as_weak());
     let send = move |c: UiCommand| {
         let _ = tx.send(c);
@@ -211,6 +213,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             end_watch(app);
             s.set_logged_in(false);
             s.set_appearance_open(false);
+            s.set_patch_notes_open(false);
             s.set_settings_open(false);
             s.set_picking_audio(false);
             s.set_picking_source(false);

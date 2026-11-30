@@ -2,19 +2,30 @@ import { Button, LineEdit, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiState, LoginStage } from "state.slint";
 
+component Brand inherits HorizontalLayout {
+    alignment: center;
+    spacing: 10px;
+    Image {
+        source: @image-url("../../packaging/linux/io.github.theofbonin.FluxShare.svg");
+        width: 34px;
+        height: 34px;
+    }
+    Text {
+        text: "FluxShare"; // no-tr
+        font-size: 30px;
+        font-weight: 700;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+}
+
 // Startup with a saved token: shown until the gateway is ready (static, nothing animates).
 export component ConnectingScreen inherits Rectangle {
     background: @linear-gradient(135deg, #182640, Theme.bg);
     VerticalLayout {
         alignment: center;
         spacing: 10px;
-        Text {
-            text: "FluxShare"; // no-tr
-            font-size: 30px;
-            font-weight: 700;
-            color: Theme.text;
-            horizontal-alignment: center;
-        }
+        Brand { }
         Text {
             text: @tr("Connecting…");
             color: Theme.muted;
@@ -38,13 +49,7 @@ export component LoginScreen inherits Rectangle {
                 VerticalLayout {
                     padding: 28px;
                     spacing: 12px;
-                    Text {
-                        text: "FluxShare"; // no-tr
-                        font-size: 30px;
-                        font-weight: 700;
-                        color: Theme.text;
-                        horizontal-alignment: center;
-                    }
+                    Brand { }
 
                     if UiState.login-stage == LoginStage.start && UiState.guide-open: VerticalLayout {
                         spacing: 10px;
