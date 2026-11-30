@@ -28,6 +28,7 @@ async fn main() -> anyhow::Result<()> {
                 "its audio pids: {:?}",
                 capture::window_audio_pids(&w, &apps)
             );
+            println!("all its pids: {:?}", capture::window_process_pids(&w));
         }
     }
     Ok(())

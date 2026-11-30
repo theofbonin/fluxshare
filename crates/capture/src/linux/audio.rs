@@ -258,7 +258,16 @@ pub fn capture_app_audio(
     pid: u32,
     on_pcm: impl FnMut(&[i16]) + Send + 'static,
 ) -> Result<AudioCapture> {
-    start(Filter::Only(pid), on_pcm)
+    start(Filter::Only(vec![pid]), on_pcm)
+}
+
+/// Like [`capture_app_audio`] for several processes (e.g. all processes of one app, including
+/// ones that have no playback stream yet).
+pub fn capture_apps_audio(
+    pids: &[u32],
+    on_pcm: impl FnMut(&[i16]) + Send + 'static,
+) -> Result<AudioCapture> {
+    start(Filter::Only(pids.to_vec()), on_pcm)
 }
 
 /// Capture every application's playback (current and future streams) except processes in
@@ -273,14 +282,14 @@ pub fn capture_all_audio_except(
 
 /// Which playback streams to capture.
 enum Filter {
-    Only(u32),
+    Only(Vec<u32>),
     AllExcept(Vec<u32>),
 }
 
 impl Filter {
     fn matches(&self, pid: Option<u32>) -> bool {
         match self {
-            Filter::Only(p) => pid == Some(*p),
+            Filter::Only(ps) => pid.is_some_and(|p| ps.contains(&p)),
             Filter::AllExcept(ex) => pid.is_none_or(|p| !ex.contains(&p)),
         }
     }

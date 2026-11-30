@@ -1,6 +1,6 @@
 # FluxShare architecture
 
-Minimal native Fluxer client: log in, pick server + voice channel, share screen/window (window audio only),
+Minimal native Fluxer client: log in, pick server + voice channel, share screen/window (with app audio),
 watch others' streams. Linux (GNOME Wayland) first, Windows later. Goal: lowest possible memory.
 
 Specs (read the parts relevant to you):

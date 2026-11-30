@@ -6,8 +6,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
     AudioCapture, Capture, SharedWindow, add_media_titles, capture_all_audio_except,
-    capture_app_audio, list_audio_apps, pick, playing_audio_apps, shared_window,
-    window_audio_pids,
+    capture_app_audio, capture_apps_audio, list_audio_apps, pick, playing_audio_apps,
+    shared_window, window_audio_pids, window_process_pids,
 };
 
 #[cfg(windows)]

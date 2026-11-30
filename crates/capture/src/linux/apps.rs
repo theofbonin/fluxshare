@@ -72,6 +72,28 @@ fn find_window(v: &Variant) -> Option<SharedWindow> {
 /// PIDs in `apps` that belong to the app owning `win`: the process (or one of its parents) was
 /// launched as that desktop app, or runs the desktop entry's executable.
 pub fn window_audio_pids(win: &SharedWindow, apps: &[AudioApp]) -> Vec<u32> {
+    let Some((keys, dirs)) = app_keys(win) else { return vec![] };
+    apps.iter()
+        .filter(|a| process_matches(a.pid, &keys, &dirs))
+        .map(|a| a.pid)
+        .collect()
+}
+
+/// Every running process (except us) of the app owning `win`, also those with no playback
+/// stream yet: capturing these PIDs catches audio the app starts later (e.g. a game stream that
+/// opens its audio output only once it connects).
+pub fn window_process_pids(win: &SharedWindow) -> Vec<u32> {
+    let Some((keys, dirs)) = app_keys(win) else { return vec![] };
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return vec![] };
+    entries
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&p| p != me && process_matches(p, &keys, &dirs))
+        .collect()
+}
+
+/// Names (lowercase) and executable directories identifying the app owning `win`.
+fn app_keys(win: &SharedWindow) -> Option<(Vec<String>, Vec<PathBuf>)> {
     let id = win.app_id.trim_end_matches(".desktop");
     let entry = desktop_entry(id);
     let mut keys: Vec<String> = vec![id.to_lowercase()];
@@ -92,13 +114,7 @@ pub fn window_audio_pids(win: &SharedWindow, apps: &[AudioApp]) -> Vec<u32> {
         }
     }
     keys.retain(|k| !k.is_empty());
-    if keys.is_empty() {
-        return vec![];
-    }
-    apps.iter()
-        .filter(|a| process_matches(a.pid, &keys, &dirs))
-        .map(|a| a.pid)
-        .collect()
+    (!keys.is_empty()).then_some((keys, dirs))
 }
 
 fn process_matches(pid: u32, keys: &[String], dirs: &[PathBuf]) -> bool {

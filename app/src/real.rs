@@ -52,6 +52,9 @@ enum AudioSrc {
     None,
     /// Every app except FluxShare.
     AllApps,
+    /// Every app except FluxShare and these processes (chat apps, for full-screen shares).
+    #[cfg(not(windows))]
+    AllAppsExcept(Vec<u32>),
     /// All processes named `name`; `others` = pids of the other listed apps.
     App {
         name: String,
@@ -59,6 +62,9 @@ enum AudioSrc {
         #[cfg_attr(windows, allow(dead_code))] // Windows captures by process tree instead
         others: Vec<u32>,
     },
+    /// Exactly these processes (the shared window's app before it plays anything).
+    #[cfg(not(windows))]
+    Pids { name: String, pids: Vec<u32> },
 }
 
 impl AudioSrc {
@@ -781,10 +787,30 @@ impl State {
                     }
                 };
                 match kind {
-                    capture::SourceKind::Screen => {
-                        #[cfg(not(windows))]
+                    // Whole screen, Linux: everything you hear except chat apps (others' voices) and us.
+                    #[cfg(not(windows))]
+                    capture::SourceKind::Screen if !self.manual_window_audio => {
                         save_restore_token(kind, cap.restore_token());
-                        self.start_share(cap, AudioSrc::None).await;
+                        let apps = audio_apps(capture::list_audio_apps).await;
+                        let voice: Vec<u32> = apps.iter().filter(|a| is_voice_app(a)).map(|a| a.pid).collect();
+                        tracing::info!("screen audio: all apps except {voice:?}");
+                        self.start_share(cap, AudioSrc::AllAppsExcept(voice)).await;
+                    }
+                    // Whole screen, Windows (loopback can only leave out FluxShare itself, not chat
+                    // apps): the one app playing besides chat apps, else ask.
+                    #[cfg(windows)]
+                    capture::SourceKind::Screen if !self.manual_window_audio => {
+                        let apps = audio_apps(capture::playing_audio_apps).await;
+                        let mut names: Vec<&str> = apps.iter().filter(|a| !is_voice_app(a)).map(|a| a.name.as_str()).collect();
+                        names.sort_unstable();
+                        names.dedup();
+                        match names[..] {
+                            [one] => {
+                                let src = AudioSrc::app(&apps, one);
+                                self.start_share(cap, src).await;
+                            }
+                            _ => self.offer_audio_picker(cap, kind).await,
+                        }
                     }
                     capture::SourceKind::Window if !self.manual_window_audio => {
                         // Windows knows the window's process: capture its process tree.
@@ -812,6 +838,12 @@ impl State {
                                     let others = apps.iter().map(|a| a.pid).filter(|p| !mine.contains(p)).collect();
                                     AudioSrc::App { name, pids: mine, others }
                                 }
+                                // Its app isn't playing yet: follow all its processes.
+                                Some((win, _)) if !capture::window_process_pids(&win).is_empty() => {
+                                    let pids = capture::window_process_pids(&win);
+                                    tracing::info!("shared window's app has no audio yet, following pids {pids:?}");
+                                    AudioSrc::Pids { name: win.title, pids }
+                                }
                                 _ => {
                                     let apps = audio_apps(capture::playing_audio_apps).await;
                                     let mut names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
@@ -826,33 +858,8 @@ impl State {
                         };
                         self.start_share(cap, src).await;
                     }
-                    capture::SourceKind::Window => {
-                        #[cfg_attr(windows, allow(unused_mut))]
-                        let mut apps = audio_apps(capture::list_audio_apps).await;
-                        // Rows say what each app plays; the shared window's app comes first,
-                        // titled with the window title.
-                        #[cfg(not(windows))]
-                        {
-                            capture::add_media_titles(&mut apps).await;
-                            if let Some((win, mine)) = shared_window_pids(&cap, &apps).await {
-                                for a in apps.iter_mut().filter(|a| mine.contains(&a.pid) && !win.title.is_empty()) {
-                                    a.title = Some(win.title.clone());
-                                }
-                                apps.sort_by_key(|a| !mine.contains(&a.pid));
-                            }
-                        }
-                        self.pending_window = Some(cap);
-                        self.audio_apps = apps;
-                        let mut rows: Vec<AudioAppInfo> = Vec::new();
-                        let mut seen: Vec<&str> = Vec::new();
-                        for a in &self.audio_apps {
-                            if !seen.contains(&a.name.as_str()) {
-                                seen.push(&a.name);
-                                rows.push(AudioAppInfo { pid: a.pid, name: audio_row_label(&self.audio_apps, &a.name) });
-                            }
-                        }
-                        self.ui.send(Ev::AudioApps(rows));
-                    }
+                    // Manual audio choice (window or screen).
+                    capture::SourceKind::Window | capture::SourceKind::Screen => self.offer_audio_picker(cap, kind).await,
                 }
             }
             Internal::CaptureEnded(epoch) => {
@@ -931,6 +938,41 @@ impl State {
         });
     }
 
+    /// Shows the audio picker for a share that is ready to start (`cap` waits meanwhile).
+    #[cfg_attr(windows, allow(unused_variables))]
+    async fn offer_audio_picker(&mut self, cap: capture::Capture, kind: capture::SourceKind) {
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut apps = audio_apps(capture::list_audio_apps).await;
+        // Rows say what each app plays; the shared window's app comes first,
+        // titled with the window title.
+        #[cfg(not(windows))]
+        {
+            if kind == capture::SourceKind::Screen {
+                save_restore_token(kind, cap.restore_token());
+            }
+            capture::add_media_titles(&mut apps).await;
+            if kind == capture::SourceKind::Window
+                && let Some((win, mine)) = shared_window_pids(&cap, &apps).await
+            {
+                for a in apps.iter_mut().filter(|a| mine.contains(&a.pid) && !win.title.is_empty()) {
+                    a.title = Some(win.title.clone());
+                }
+                apps.sort_by_key(|a| !mine.contains(&a.pid));
+            }
+        }
+        self.pending_window = Some(cap);
+        self.audio_apps = apps;
+        let mut rows: Vec<AudioAppInfo> = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for a in &self.audio_apps {
+            if !seen.contains(&a.name.as_str()) {
+                seen.push(&a.name);
+                rows.push(AudioAppInfo { pid: a.pid, name: audio_row_label(&self.audio_apps, &a.name) });
+            }
+        }
+        self.ui.send(Ev::AudioApps(rows));
+    }
+
     async fn start_share(&mut self, cap: capture::Capture, audio_src: AudioSrc) {
         let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) else { return };
         let (width, height, fps) = self.quality.params();
@@ -977,6 +1019,8 @@ impl State {
         let mut status = format!("{width}×{height} · {fps} fps");
         match (has_audio, &audio_src) {
             (true, AudioSrc::App { name, .. }) => status += &format!(" · {}", tr!("Audio: {}", name)),
+            #[cfg(not(windows))]
+            (true, AudioSrc::Pids { name, .. }) => status += &format!(" · {}", tr!("Audio: {}", name)),
             (true, _) => status += &format!(" · {}", tr!("Audio: all apps")),
             (false, _) => {}
         }
@@ -1243,6 +1287,21 @@ async fn audio_apps(list: fn() -> anyhow::Result<Vec<capture::AudioApp>>) -> Vec
     }
 }
 
+/// Voice/chat apps: their audio is other people talking, which shouldn't go into a screen share.
+fn is_voice_app(a: &capture::AudioApp) -> bool {
+    const NAMES: &[&str] = &[
+        "discord", "vesktop", "legcord", "armcord", "webcord", "equibop", "fluxer", "webrtc voiceengine",
+        "teamspeak", "ts3client", "mumble", "signal", "telegram", "slack", "zoom", "skype", "teams", "element",
+    ];
+    #[cfg(not(windows))]
+    let comm = std::fs::read_to_string(format!("/proc/{}/comm", a.pid)).unwrap_or_default();
+    #[cfg(windows)]
+    let comm = String::new();
+    [a.name.as_str(), a.launcher.as_deref().unwrap_or(""), comm.trim()]
+        .iter()
+        .any(|n| NAMES.iter().any(|v| n.to_lowercase().contains(v)))
+}
+
 /// The window shared in `cap` (GNOME) and the PIDs in `apps` that belong to its app.
 #[cfg(not(windows))]
 async fn shared_window_pids(cap: &capture::Capture, apps: &[capture::AudioApp]) -> Option<(capture::SharedWindow, Vec<u32>)> {
@@ -1283,6 +1342,13 @@ fn start_audio(src: &AudioSrc, share: ShareHandle) -> Option<anyhow::Result<capt
             capture::capture_all_audio_except(&exclude, push)
         }
         AudioSrc::AllApps => capture::capture_all_audio_except(&[me], push),
+        #[cfg(not(windows))]
+        AudioSrc::AllAppsExcept(skip) => {
+            let exclude: Vec<u32> = skip.iter().copied().chain([me]).collect();
+            capture::capture_all_audio_except(&exclude, push)
+        }
+        #[cfg(not(windows))]
+        AudioSrc::Pids { pids, .. } => capture::capture_apps_audio(pids, push),
     })
 }
 

@@ -394,6 +394,7 @@ impl Egl {
         id: usize,
         planes: &[Plane],
         (w, h): (u32, u32),
+        (cx, cy, cw, ch): (u32, u32, u32, u32),
         fourcc: u32,
         modifier: u64,
         (dw, dh): (u32, u32),
@@ -405,7 +406,8 @@ impl Egl {
             "bad plane count {}",
             planes.len()
         );
-        ensure!(dw > 0 && dh > 0 && dw <= w && dh <= h, "bad output size");
+        ensure!(cw > 0 && ch > 0 && cx + cw <= w && cy + ch <= h, "bad crop");
+        ensure!(dw > 0 && dh > 0 && dw <= cw && dh <= ch, "bad output size");
         ensure!(
             dst_stride.is_multiple_of(4) && dst_stride >= dw * 4,
             "bad stride"
@@ -439,20 +441,21 @@ impl Egl {
         // SAFETY: GL calls on objects we own, with this context current; `dst` was checked to
         // hold the whole `dw`x`dh` image at `dst_stride`.
         unsafe {
-            let read_fbo = if (dw, dh) == (w, h) {
-                src
+            // Rows are in memory order (GL row 0 = first buffer row), so the crop maps directly.
+            let (read_fbo, rx, ry) = if (dw, dh) == (cw, ch) {
+                (src, cx, cy)
             } else {
-                self.ensure_stages((w, h), (dw, dh));
+                self.ensure_stages((cw, ch), (dw, dh));
                 let f = &self.f;
-                let (mut from, mut fw, mut fh) = (src, w, h);
+                let (mut from, mut fx, mut fy, mut fw, mut fh) = (src, cx, cy, cw, ch);
                 for t in &self.stages {
                     (f.glBindFramebuffer)(GL_READ_FRAMEBUFFER, from);
                     (f.glBindFramebuffer)(GL_DRAW_FRAMEBUFFER, t.fbo);
                     (f.glBlitFramebuffer)(
-                        0,
-                        0,
-                        fw as i32,
-                        fh as i32,
+                        fx as i32,
+                        fy as i32,
+                        (fx + fw) as i32,
+                        (fy + fh) as i32,
                         0,
                         0,
                         t.w as i32,
@@ -460,17 +463,17 @@ impl Egl {
                         GL_COLOR_BUFFER_BIT,
                         GL_LINEAR,
                     );
-                    (from, fw, fh) = (t.fbo, t.w, t.h);
+                    (from, fx, fy, fw, fh) = (t.fbo, 0, 0, t.w, t.h);
                 }
-                from
+                (from, 0, 0)
             };
             let f = &self.f;
             (f.glBindFramebuffer)(GL_READ_FRAMEBUFFER, read_fbo);
             (f.glPixelStorei)(GL_PACK_ALIGNMENT, 4);
             (f.glPixelStorei)(GL_PACK_ROW_LENGTH, (dst_stride / 4) as i32);
             (f.glReadPixels)(
-                0,
-                0,
+                rx as i32,
+                ry as i32,
                 dw as i32,
                 dh as i32,
                 GL_BGRA,

@@ -242,7 +242,7 @@ component SettingsView inherits Card {
                 }
             }
             CheckBox {
-                text: @tr("Choose window audio manually");
+                text: @tr("Choose share audio manually");
                 checked <=> UiState.manual-window-audio;
                 toggled => { UiState.set-manual-window-audio(self.checked); }
             }

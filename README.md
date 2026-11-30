@@ -1,11 +1,11 @@
 # FluxShare
 
 A minimal, low-memory native client for [Fluxer](https://fluxer.com) focused on screen sharing:
-log in, pick a server and voice channel, share your screen or a window (with one app's audio),
+log in, pick a server and voice channel, share your screen (with all apps' audio) or a window (with one app's audio),
 and watch other people's streams. Rust + Slint (software renderer) + LiveKit. ~25 MB RSS idle.
 
 Settings: stream quality (720p30 by default / 1080p30 / 1080p60), encoder (Auto by default, VP8,
-H.264, or H.264 on an NVIDIA GPU on Linux), manual window-audio picker, and an optional preview of
+H.264, or H.264 on an NVIDIA GPU on Linux), manual audio picker, and an optional preview of
 your own stream. Auto = VP8 at 720p; at 1080p the NVIDIA encoder when there is one, else VP8. The
 status line shows what is really used (e.g. "Auto → VP8"). If H.264/NVIDIA stops producing frames
 mid-share, the stream is republished in VP8 within a few seconds.
@@ -115,8 +115,10 @@ Release builds have no console window. Login token and settings live in `%APPDAT
   *Share screen*, even if there is only one; windows for *Share window*) before capturing anything. Capture uses Windows.Graphics.Capture, with the cursor,
   no yellow border (Windows 11), frames downscaled on the GPU to the stream size before readback.
 - **Window audio is automatic**: a window share captures the audio of that window's process tree
-  (browsers: the whole browser). "Choose window audio manually" in settings shows the app list.
-  "All apps" captures everything except FluxShare itself.
+  (browsers: the whole browser). "Choose share audio manually" in settings shows the app list.
+  "All apps" captures everything except FluxShare itself. Screen shares send the audio of the one app
+  playing besides chat apps like Discord; if several are playing, FluxShare asks. (Linux sends all
+  apps' audio except chat apps.)
 - **Watched streams' audio** plays on the default output device (follows device changes).
 - **While sharing**, FluxShare keeps the display awake. It does not raise its priority by default
   (that made games stutter); `FLUXSHARE_PRIORITY=1` turns on the official app's boost (process

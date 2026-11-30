@@ -307,6 +307,8 @@ struct State {
     last_dims: Option<(u32, u32, u32, bool)>,
     /// Source size of `last` (larger than `last_dims` when scaled on the GPU).
     last_src: (u32, u32),
+    /// Top-left of the crop region `last` shows, in buffer coordinates (cursor positions use them).
+    last_origin: (u32, u32),
     /// DMA-BUF frames are scaled to fit this (0 = no limit).
     max_size: (u32, u32),
     /// Pixels under the cursor drawn into `last`, and where (x0, y0, x1, y1).
@@ -357,6 +359,7 @@ impl State {
             last: Vec::new(),
             last_dims: None,
             last_src: (0, 0),
+            last_origin: (0, 0),
             max_size: (0, 0),
             under: Vec::new(),
             saved: None,
@@ -457,6 +460,7 @@ impl State {
             (w as usize, h as usize),
             stride_u,
             (self.last_src.0 as usize, self.last_src.1 as usize),
+            (self.last_origin.0 as i64, self.last_origin.1 as i64),
             &mut self.under,
         );
         (self.on_frame)(&Frame {
@@ -561,23 +565,24 @@ impl Cursor {
         changed
     }
 
-    /// Blend the cursor onto a BGRx/BGRA frame of size `fw`x`fh` that shows a source of size
-    /// `src` (position and bitmap are scaled to match), saving the covered pixels into `under`.
-    /// Returns the covered rectangle.
+    /// Blend the cursor onto a BGRx/BGRA frame of size `fw`x`fh` that shows a source region of
+    /// size `src` starting at `origin` in buffer coordinates (position and bitmap are scaled to
+    /// match), saving the covered pixels into `under`. Returns the covered rectangle.
     fn draw(
         &mut self,
         frame: &mut [u8],
         (fw, fh): (usize, usize),
         stride: usize,
         src: (usize, usize),
+        origin: (i64, i64),
         under: &mut Vec<u8>,
     ) -> Option<(usize, usize, usize, usize)> {
         if !self.visible || self.w == 0 {
             return None;
         }
         let (mut left, mut top) = (
-            i64::from(self.x) - i64::from(self.hot_x),
-            i64::from(self.y) - i64::from(self.hot_y),
+            i64::from(self.x) - i64::from(self.hot_x) - origin.0,
+            i64::from(self.y) - i64::from(self.hot_y) - origin.1,
         );
         let (pixels, cw, ch) = if src == (fw, fh) || src.0 == 0 || src.1 == 0 {
             (&self.pixels, self.w, self.h)
@@ -843,6 +848,24 @@ fn param_changed(stream: &pw::stream::Stream, st: &mut State, id: u32, param: Op
     if st.cursor_meta {
         objs.push(meta);
     }
+    // Region of the buffer with content: window captures can be smaller than the stream (GNOME
+    // keeps the stream size and crops when the window is smaller), the rest is black.
+    objs.push(Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        properties: vec![
+            Property {
+                key: spa::sys::SPA_PARAM_META_type,
+                flags: PropertyFlags::empty(),
+                value: Value::Id(Id(spa::sys::SPA_META_VideoCrop)),
+            },
+            Property {
+                key: spa::sys::SPA_PARAM_META_size,
+                flags: PropertyFlags::empty(),
+                value: Value::Int(size_of::<spa::sys::spa_meta_region>() as i32),
+            },
+        ],
+    });
     let Ok(bytes) = objs.into_iter().map(serialize).collect::<Result<Vec<_>>>() else {
         return;
     };
@@ -924,6 +947,7 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
         st.bufs.push(b);
     }
     let mut video = None;
+    let mut crop = None;
     let mut has_meta = false;
     let mut cursor_changed = false;
     for i in 0..st.bufs.len() {
@@ -939,6 +963,7 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
             cursor_changed |= st.cursor.update(m);
         }
         if let Some(v) = unsafe { video_data(sb, &st.info) } {
+            crop = unsafe { crop_of(sb, &st.info) };
             video = Some(match v {
                 Video::Dma(_, p, n, a) => Video::Dma(st.bufs[i] as usize, p, n, a),
                 v => v,
@@ -955,6 +980,10 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
         }
     }
     let s = st.info.size();
+    let (cx, cy, cw, ch) = crop.unwrap_or((0, 0, s.width, s.height));
+    if video.is_some() {
+        st.size.store(pack(cw, ch), Ordering::Relaxed);
+    }
     let bgra = st.info.format() == VideoFormat::BGRA;
     // DMA-BUF: read back into our own memory, then treat it like a mapped SHM buffer.
     let mut dma_target = None;
@@ -968,13 +997,16 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
         _ => true,
     };
     if let (Some(Video::Dma(id, planes, n, _)), true) = (&video, ready) {
-        let (dw, dh) = fit((s.width, s.height), st.max_size);
+        let (dw, dh) = fit((cw, ch), st.max_size);
         let stride = dw * 4;
         let buf = if has_meta { &mut st.last } else { &mut st.readback };
         buf.resize(stride as usize * dh as usize, 0);
         let (fourcc, modifier) = (drm_fourcc(st.info.format()), st.modifier.unwrap_or(egl::MOD_INVALID));
         let res = match &mut st.egl {
-            Some(e) => e.read(*id, &planes[..*n], (s.width, s.height), fourcc, modifier, (dw, dh), buf, stride),
+            Some(e) => {
+                let full = (s.width, s.height);
+                e.read(*id, &planes[..*n], full, (cx, cy, cw, ch), fourcc, modifier, (dw, dh), buf, stride)
+            }
             None => Err(anyhow!("no EGL")),
         };
         match res {
@@ -999,16 +1031,19 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
     match (video, dma_target) {
         (Some(Video::Shm(data, stride, ty)), _) => {
             st.buffer_type.store(ty, Ordering::Relaxed);
+            let start = cy as usize * stride as usize + cx as usize * 4;
+            let data = &data[start..start + stride as usize * (ch as usize - 1) + cw as usize * 4];
             if has_meta {
                 st.last.clear();
                 st.last.extend_from_slice(data);
                 st.saved = None;
-                st.last_dims = Some((s.width, s.height, stride, bgra));
-                st.last_src = (s.width, s.height);
+                st.last_dims = Some((cw, ch, stride, bgra));
+                st.last_src = (cw, ch);
+                st.last_origin = (cx, cy);
                 st.emit(false);
             } else {
                 // Cursor embedded by the compositor: hand out the mapped buffer itself.
-                (st.on_frame)(&Frame { width: s.width, height: s.height, stride, data, bgra });
+                (st.on_frame)(&Frame { width: cw, height: ch, stride, data, bgra });
             }
         }
         (Some(Video::Dma(_, _, _, acquire)), Some((dw, dh))) => {
@@ -1019,7 +1054,8 @@ fn process(stream: &pw::stream::Stream, st: &mut State) {
             if has_meta {
                 st.saved = None;
                 st.last_dims = Some((dw, dh, stride, bgra));
-                st.last_src = (s.width, s.height);
+                st.last_src = (cw, ch);
+                st.last_origin = (cx, cy);
                 st.emit(false);
             } else {
                 let data = &st.readback;
@@ -1108,6 +1144,22 @@ unsafe fn find_meta<'a>(sb: *const spa::sys::spa_buffer, ty: u32) -> Option<&'a 
     let metas = unsafe { std::slice::from_raw_parts(sb.metas, sb.n_metas as usize) };
     let m = metas.iter().find(|m| m.type_ == ty && !m.data.is_null())?;
     Some(unsafe { std::slice::from_raw_parts(m.data.cast::<u8>(), m.size as usize) })
+}
+
+/// The buffer's `SPA_META_VideoCrop` region (x, y, w, h), if set and inside the frame.
+///
+/// # Safety
+/// `sb` must be a valid buffer that is still dequeued.
+unsafe fn crop_of(sb: *const spa::sys::spa_buffer, info: &VideoInfoRaw) -> Option<(u32, u32, u32, u32)> {
+    let m = unsafe { find_meta(sb, spa::sys::SPA_META_VideoCrop) }?;
+    if m.len() < size_of::<spa::sys::spa_meta_region>() {
+        return None;
+    }
+    // SAFETY: length checked; plain integers.
+    let r = unsafe { std::ptr::read_unaligned(m.as_ptr().cast::<spa::sys::spa_meta_region>()) }.region;
+    let s = info.size();
+    let (x, y, w, h) = (u32::try_from(r.position.x).ok()?, u32::try_from(r.position.y).ok()?, r.size.width, r.size.height);
+    (w > 0 && h > 0 && x.checked_add(w)? <= s.width && y.checked_add(h)? <= s.height).then_some((x, y, w, h))
 }
 
 /// The frame of a buffer, if it carries a complete new video frame: mapped pixels + stride +
@@ -1333,7 +1385,7 @@ mod tests {
         // 4x4 frame showing an 8x8 source: cursor at (2, 2), 1x1.
         let mut frame = vec![100u8; 16 * 4];
         let mut under = Vec::new();
-        assert_eq!(c.draw(&mut frame, (4, 4), 16, (8, 8), &mut under), Some((2, 2, 3, 3)));
+        assert_eq!(c.draw(&mut frame, (4, 4), 16, (8, 8), (0, 0), &mut under), Some((2, 2, 3, 3)));
         assert_eq!(frame[2 * 16 + 2 * 4..2 * 16 + 3 * 4], [0, 0, 255, 255]);
         assert_eq!(frame[3 * 16 + 3 * 4..3 * 16 + 4 * 4], [100; 4]);
     }

@@ -1,7 +1,7 @@
 //! In-app updater. Checks GitHub releases ~3 s after startup and every hour (one small HTTPS
 //! request, nothing kept afterwards), shows "Update to vX.Y.Z" when a newer release has a build
-//! for this install type, and on click downloads it (streamed to disk), verifies it against the
-//! release's SHA256SUMS and installs it:
+//! for this install type, and on click checks again and downloads the newest one (streamed to
+//! disk), verifies it against the release's SHA256SUMS and installs it:
 //! - Windows: swap the running exe (old one renamed to `<exe>.old`, deleted on next start).
 //! - .deb (`/usr/bin/fluxshare` owned by dpkg): `pkexec apt-get install -y <deb>`.
 //! - Other Linux: replace the binary in place if its directory is writable, else open the release
@@ -199,6 +199,11 @@ async fn install(version: String, app: slint::Weak<AppWindow>, quit: UnboundedSe
         let _ = app.upgrade_in_event_loop(move |app| f(&app.global::<UiState>()));
     };
     let status = |s: String| ui(Box::new(move |st| st.set_update_status(s.into())));
+    // The button may be hours old: install whatever is newest now (else the one shown).
+    let version = match newer_release().await {
+        Ok(Some(v)) => v,
+        _ => version,
+    };
     match install_for(&version, &status).await {
         Ok(Some(exe)) => {
             *RELAUNCH.lock().unwrap() = Some(exe);

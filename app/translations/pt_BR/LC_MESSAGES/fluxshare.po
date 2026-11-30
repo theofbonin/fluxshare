@@ -129,8 +129,8 @@ msgstr "H.264 na GPU NVIDIA"
 msgid "Lowest CPU use. Takes about 100 MB more memory while sharing."
 msgstr "Menor uso de CPU. Usa cerca de 100 MB a mais de memória durante a transmissão."
 
-msgid "Choose window audio manually"
-msgstr "Escolher o áudio da janela manualmente"
+msgid "Choose share audio manually"
+msgstr "Escolher o áudio da transmissão manualmente"
 
 msgid "Hardware video decoding"
 msgstr "Decodificação de vídeo por hardware"

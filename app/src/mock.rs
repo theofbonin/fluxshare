@@ -209,9 +209,9 @@ impl State {
                 self.ui.send(Ev::Left);
                 self.send_channels();
             }
-            UiCommand::ShareScreen => self.start_share(None),
+            UiCommand::ShareScreen if !self.manual_window_audio => self.start_share(Some("all apps")),
             UiCommand::ShareWindow if !self.manual_window_audio => self.start_share(Some("Firefox")),
-            UiCommand::ShareWindow => self.ui.send(Ev::AudioApps(vec![
+            UiCommand::ShareScreen | UiCommand::ShareWindow => self.ui.send(Ev::AudioApps(vec![
                 AudioAppInfo { pid: 4242, name: "Firefox".into() },
                 AudioAppInfo { pid: 5151, name: "Spotify".into() },
                 AudioAppInfo { pid: 6060, name: "mpv".into() },
