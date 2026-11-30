@@ -57,7 +57,7 @@ Download from [Releases](https://github.com/theofbonin/fluxshare/releases):
 | Any Linux (offline Flatpak) | `fluxshare-*-x86_64.flatpak` | `flatpak install --user fluxshare-*.flatpak` (also updates from the repo above) |
 | Debian 13 / Ubuntu 24.04+ | `fluxshare-*-amd64.deb` | `sudo apt install ./fluxshare-*.deb` |
 | Other Linux | `fluxshare-*-linux-x64.tar.gz` | Unpack, run `./fluxshare` (needs glibc ≥ 2.39, PipeWire) |
-| macOS (preview, Apple Silicon / Intel) | `fluxshare-*-macos-arm64.tar.gz` / `-macos-x86_64.tar.gz` | Unpack, run `./fluxshare` (see [macOS](#macos-preview)) |
+| macOS (preview, Apple Silicon) | `fluxshare-*-macos-arm64.tar.gz` | Unpack, run `./fluxshare` (see [macOS](#macos-preview)) |
 
 Releases are marked as pre-releases while FluxShare is young. Each release has a `SHA256SUMS` file to check downloads.
 

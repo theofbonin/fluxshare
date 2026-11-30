@@ -164,15 +164,7 @@ jobs:
   macos:
     needs: check
     if: inputs.platforms == 'all' || inputs.platforms == 'macos'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       # apple-metal's Swift bridge references Metal APIs from the macOS 26 SDK.
@@ -186,10 +178,10 @@ jobs:
         run: |
           cargo build --locked --release -p fluxshare
           mkdir -p dist
-          tar -czf "dist/fluxshare-${{ needs.check.outputs.version }}-macos-${{ matrix.arch }}.tar.gz" -C target/release fluxshare
+          tar -czf "dist/fluxshare-${{ needs.check.outputs.version }}-macos-arm64.tar.gz" -C target/release fluxshare
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.arch }}
+          name: release-macos-arm64
           path: dist/*.tar.gz
           if-no-files-found: error
 
