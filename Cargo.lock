@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "capture"
-version = "0.8.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -1438,7 +1438,7 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
 name = "fluxer-api"
-version = "0.8.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "fluxshare"
-version = "0.8.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "capture",
@@ -3251,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "0.8.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "futures-util",

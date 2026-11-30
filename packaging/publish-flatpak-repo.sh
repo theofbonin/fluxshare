@@ -16,10 +16,33 @@
 # its own history (pruned to depth 3), so git history would only pile up binaries.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+standalone=0
+if [ "${1:-}" = --standalone ]; then
+  standalone=1
+  shift
+  [ "$#" -eq 2 ] || { echo "usage: $0 --standalone BINARY BUNDLE_OUT" >&2; exit 1; }
+fi
 BIN=${1:-target/release/fluxshare}
 BUNDLE=${2:-}
 APP_ID=io.github.theofbonin.FluxShare
 PKG=packaging/linux
+# Build the app dir using the prebuilt binary.
+F=$(mktemp -d); trap 'rm -rf "$F"' EXIT
+flatpak build-init "$F/app" "$APP_ID" org.freedesktop.Sdk//26.08 org.freedesktop.Platform//26.08 2>/dev/null \
+  || flatpak build-init "$F/app" "$APP_ID" org.freedesktop.Platform//26.08 org.freedesktop.Platform//26.08
+install -Dm755 "$BIN" "$F/app/files/bin/fluxshare"
+install -Dm644 "$PKG/$APP_ID.desktop" "$F/app/files/share/applications/$APP_ID.desktop"
+install -Dm644 "$PKG/$APP_ID.svg" "$F/app/files/share/icons/hicolor/scalable/apps/$APP_ID.svg"
+flatpak build-finish "$F/app" --command=fluxshare \
+  --share=network --share=ipc --socket=wayland --socket=fallback-x11 --socket=pulseaudio \
+  --device=dri --filesystem=xdg-run/pipewire-0 >/dev/null
+if [ "$standalone" = 1 ]; then
+  flatpak build-export "$F/repo" "$F/app" stable >/dev/null
+  flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+    "$F/repo" "$BUNDLE" "$APP_ID" stable
+  exit 0
+fi
+
 BASE_URL=https://theofbonin.github.io/fluxshare
 GIT_URL=$(git remote get-url origin)
 GIT_USER=(-c user.name="$(git config user.name)" -c user.email="$(git config user.email)")
@@ -35,16 +58,6 @@ if [ ! -d "$SITE/repo" ]; then
   rm -rf "$SITE/.git"
 fi
 
-# Build the app dir (prebuilt binary on org.freedesktop.Platform) and export it, signed.
-F=$(mktemp -d); trap 'rm -rf "$F"' EXIT
-flatpak build-init "$F/app" "$APP_ID" org.freedesktop.Sdk//26.08 org.freedesktop.Platform//26.08 2>/dev/null \
-  || flatpak build-init "$F/app" "$APP_ID" org.freedesktop.Platform//26.08 org.freedesktop.Platform//26.08
-install -Dm755 "$BIN" "$F/app/files/bin/fluxshare"
-install -Dm644 "$PKG/$APP_ID.desktop" "$F/app/files/share/applications/$APP_ID.desktop"
-install -Dm644 "$PKG/$APP_ID.svg" "$F/app/files/share/icons/hicolor/scalable/apps/$APP_ID.svg"
-flatpak build-finish "$F/app" --command=fluxshare \
-  --share=network --share=ipc --socket=wayland --socket=fallback-x11 --socket=pulseaudio \
-  --device=dri --filesystem=xdg-run/pipewire-0 >/dev/null
 flatpak build-export "${SIGN[@]}" "$SITE/repo" "$F/app" stable >/dev/null
 flatpak build-update-repo "${SIGN[@]}" --title=FluxShare --default-branch=stable \
   --generate-static-deltas --prune --prune-depth=3 "$SITE/repo" >/dev/null

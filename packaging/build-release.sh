@@ -11,12 +11,14 @@ PKG=packaging/linux
 DIST=dist
 rm -rf "$DIST" && mkdir -p "$DIST"
 
-cargo build --release -p fluxshare
-cargo xwin build --release --target x86_64-pc-windows-msvc -p fluxshare
+cargo build --locked --release -p fluxshare
 BIN=target/release/fluxshare
 
-# Windows
-cp target/x86_64-pc-windows-msvc/release/fluxshare.exe "$DIST/fluxshare-$VERSION-windows-x64.exe"
+# The native Windows CI job builds its own executable.
+if [ "${SKIP_WINDOWS:-0}" != 1 ]; then
+  cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p fluxshare
+  cp target/x86_64-pc-windows-msvc/release/fluxshare.exe "$DIST/fluxshare-$VERSION-windows-x64.exe"
+fi
 
 # tar.gz
 T=$(mktemp -d)
@@ -55,7 +57,11 @@ dpkg-deb --build --root-owner-group "$D" "$DIST/fluxshare-$VERSION-amd64.deb" >/
 rm -rf "$D"
 
 # Flatpak: signed repo on GitHub Pages (pushes gh-pages unless NO_PUSH=1) + bundle that updates from it
-packaging/publish-flatpak-repo.sh "$BIN" "$DIST/fluxshare-$VERSION-x86_64.flatpak"
+if [ "${STANDALONE_FLATPAK:-0}" = 1 ]; then
+  packaging/publish-flatpak-repo.sh --standalone "$BIN" "$DIST/fluxshare-$VERSION-x86_64.flatpak"
+else
+  packaging/publish-flatpak-repo.sh "$BIN" "$DIST/fluxshare-$VERSION-x86_64.flatpak"
+fi
 
 (cd "$DIST" && sha256sum * > SHA256SUMS)
 ls -la "$DIST"
