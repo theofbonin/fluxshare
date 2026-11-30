@@ -37,7 +37,8 @@ flatpak build-finish "$F/app" --command=fluxshare \
   --share=network --share=ipc --socket=wayland --socket=fallback-x11 --socket=pulseaudio \
   --device=dri --filesystem=xdg-run/pipewire-0 >/dev/null
 if [ "$standalone" = 1 ]; then
-  flatpak build-export "$F/repo" "$F/app" stable >/dev/null
+  # The release container cannot create a bubblewrap namespace. Validate our icon directly.
+  flatpak build-export --disable-sandbox "$F/repo" "$F/app" stable >/dev/null
   flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
     "$F/repo" "$BUNDLE" "$APP_ID" stable
   exit 0
