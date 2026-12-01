@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, UiCommand, UiSink};
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-use crate::backend::{encoder_status, Quality, PREVIEW_MAX_FPS};
+use crate::backend::{encoder_status, Bitrate, Quality, PREVIEW_MAX_FPS};
 #[cfg(any(target_os = "linux", windows))]
 use crate::backend::{AudioAppInfo, AudioChoice};
 use crate::i18n::tr;
@@ -165,6 +165,8 @@ struct State {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     quality: Quality,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    bitrate: Bitrate,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     encoder: Encoder,
     /// Picking a source in the portal (generation of the pick).
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -220,7 +222,9 @@ impl Backend for RealBackend {
             browser_login: None,
             mfa_ticket: None,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-            quality: Quality::default(),
+            quality: Quality::from_index(quality_setting()),
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            bitrate: Bitrate::from_index(bitrate_setting()),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             encoder: encoder_setting(),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -396,7 +400,7 @@ impl State {
             }
             #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             UiCommand::ShareWindowAudio(_) | UiCommand::CancelShareWindow | UiCommand::StopShare
-            | UiCommand::SetQuality(_) | UiCommand::SetEncoder(_) | UiCommand::SetPreview(_)
+            | UiCommand::SetQuality(_) | UiCommand::SetBitrate(_) | UiCommand::SetEncoder(_) | UiCommand::SetPreview(_)
             | UiCommand::PreviewSize { .. } | UiCommand::SetManualWindowAudio(_) => {}
             UiCommand::Watch(identity) => self.watch(identity).await,
             UiCommand::Unwatch(identity) => self.unwatch(&identity),
@@ -423,6 +427,8 @@ impl State {
             }
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             UiCommand::SetQuality(q) => self.quality = q,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            UiCommand::SetBitrate(b) => self.bitrate = b,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             UiCommand::SetEncoder(e) => {
                 self.encoder = e;
@@ -829,6 +835,11 @@ impl State {
             CallEvent::StreamStarted { .. } => {}
             CallEvent::StreamEnded { identity } => self.unwatch(&identity),
             CallEvent::Disconnected(msg) => {
+                // Its own sound instead of the "left" one.
+                if let Some(v) = self.voice.as_mut().filter(|v| v.connected_once) {
+                    v.connected_once = false;
+                    NotificationSound::Disconnected.play();
+                }
                 self.leave_voice().await;
                 self.ui.send(Ev::Left);
                 self.ui.send(Ev::Error(tr!("Voice disconnected: {}", msg)));
@@ -1118,11 +1129,7 @@ impl State {
     async fn start_share(&mut self, cap: capture::Capture, audio_src: AudioSrc) {
         let Some(call) = self.voice.as_ref().and_then(|v| v.call.as_ref()) else { return };
         let (width, height, fps) = self.quality.params();
-        let max_bitrate = match self.quality {
-            Quality::P720_30 => 3_000_000,
-            Quality::P1080_30 => 4_500_000,
-            Quality::P1080_60 => 6_000_000,
-        };
+        let max_bitrate = self.quality.max_bitrate(self.bitrate);
         let with_audio = !matches!(audio_src, AudioSrc::None);
         let opts = ShareOptions { width, height, fps, max_bitrate, with_audio, encoder: self.encoder };
         let handle = match call.start_share(opts).await {
@@ -1300,7 +1307,8 @@ impl State {
             // Source size and frame rate for the overlay, sent when they change.
             let mut stats = tokio::time::interval(Duration::from_secs(1));
             stats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let (mut last_at, mut last_frames, mut shown) = (Instant::now(), 0u64, (0, 0, 0));
+            let (mut last_at, mut last_frames) = (Instant::now(), 0u64);
+            let mut shown = (0, 0, 0, media::StreamQuality::Good);
             loop {
                 tokio::select! {
                     f = handle.next_frame() => match f {
@@ -1321,9 +1329,10 @@ impl State {
                         let secs = last_at.elapsed().as_secs_f64().max(0.001);
                         let fps = ((frames - last_frames) as f64 / secs).round() as u32;
                         (last_at, last_frames) = (Instant::now(), frames);
-                        if (w, h, fps) != shown && w > 0 {
-                            shown = (w, h, fps);
-                            ui.send(Ev::WatchStats { user_id: id.clone(), width: w, height: h, fps });
+                        let quality = handle.quality();
+                        if (w, h, fps, quality) != shown && w > 0 {
+                            shown = (w, h, fps, quality);
+                            ui.send(Ev::WatchStats { user_id: id.clone(), width: w, height: h, fps, quality });
                         }
                     }
                 }
@@ -1462,7 +1471,13 @@ fn is_voice_app(a: &capture::AudioApp) -> bool {
 #[cfg(target_os = "linux")]
 async fn shared_window_pids(cap: &capture::Capture, apps: &[capture::AudioApp]) -> Option<(capture::SharedWindow, Vec<u32>)> {
     let win = capture::shared_window(&cap.restore_token()?).await?;
-    let pids = capture::window_audio_pids(&win, apps);
+    let mut pids = capture::window_audio_pids(&win, apps);
+    // The window's app is unknown (no running process matches it): compare titles instead.
+    if pids.is_empty() && capture::window_process_pids(&win).is_empty() {
+        let mut apps = apps.to_vec();
+        capture::add_media_titles(&mut apps).await;
+        pids = capture::title_match_pids(&win, &apps);
+    }
     tracing::info!("shared window {:?} ({}): audio pids {pids:?}", win.title, win.app_id);
     Some((win, pids))
 }
@@ -1560,6 +1575,38 @@ const ENCODER: &str = "encoder";
 const LANGUAGE: &str = "language";
 const GUIDE_SEEN: &str = "guide_seen";
 const LANGUAGES: [&str; 3] = ["system", "en", "pt"];
+const SOUNDS: &str = "sounds";
+const QUALITY: &str = "quality";
+const QUALITIES: [&str; 3] = ["720p30", "1080p30", "1080p60"];
+const BITRATE: &str = "bitrate";
+const BITRATES: [&str; 3] = ["low", "normal", "high"];
+
+/// "Notification sounds" setting (default: on).
+pub fn sounds_setting() -> bool {
+    setting_value(SOUNDS).as_deref() != Some("false")
+}
+
+pub fn save_sounds(on: bool) {
+    save_setting(SOUNDS, on);
+}
+
+/// Stream quality setting: index in [`QUALITIES`] (default: 720p30).
+pub fn quality_setting() -> i32 {
+    setting_value(QUALITY).and_then(|v| QUALITIES.iter().position(|q| *q == v)).unwrap_or(0) as i32
+}
+
+pub fn save_quality(i: i32) {
+    save_setting_value(QUALITY, QUALITIES.get(i as usize).unwrap_or(&QUALITIES[0]));
+}
+
+/// Data use setting: index in [`BITRATES`] (default: normal).
+pub fn bitrate_setting() -> i32 {
+    setting_value(BITRATE).and_then(|v| BITRATES.iter().position(|b| *b == v)).unwrap_or(1) as i32
+}
+
+pub fn save_bitrate(i: i32) {
+    save_setting_value(BITRATE, BITRATES.get(i as usize).unwrap_or(&BITRATES[1]));
+}
 
 /// UI language setting: index in [`LANGUAGES`] (default: system).
 pub fn language_setting() -> i32 {
@@ -1584,17 +1631,17 @@ fn encoder_key(e: Encoder) -> &'static str {
     match e {
         Encoder::Vp8 => "vp8",
         Encoder::H264 => "h264",
-        Encoder::Nvenc => "nvenc",
+        Encoder::Gpu => "nvenc", // GPU H.264 (key kept from when it was NVIDIA-only)
         Encoder::Auto => "auto",
     }
 }
 
-/// Video encoder setting (default Auto; NVIDIA only where available, else Auto).
+/// Video encoder setting (default Auto; GPU only where available, else Auto).
 pub fn encoder_setting() -> Encoder {
     match setting_value(ENCODER).as_deref() {
         Some("vp8") => Encoder::Vp8,
         Some("h264") => Encoder::H264,
-        Some("nvenc") if media::nvenc_available() => Encoder::Nvenc,
+        Some("nvenc") if media::gpu_encoder_available() => Encoder::Gpu,
         _ => Encoder::Auto,
     }
 }

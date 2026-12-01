@@ -185,7 +185,7 @@ async fn installed_release_notes() -> Result<String> {
     let body = release.get("body").and_then(serde_json::Value::as_str).context("release notes missing")?;
     // Generated GitHub notes use Markdown headings. The app presents them as plain text.
     Ok(body.lines()
-        .filter(|line| !line.starts_with("**Full Changelog**:"))
+        .filter(|line| !line.starts_with("**Full Changelog**:") && !line.starts_with("Windows code signing:"))
         .map(|line| line.trim_start_matches('#').trim_end().trim_start())
         .collect::<Vec<_>>().join("\n").trim().to_owned())
 }

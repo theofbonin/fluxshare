@@ -92,6 +92,52 @@ pub fn window_process_pids(win: &SharedWindow) -> Vec<u32> {
         .collect()
 }
 
+/// Fallback when the window's app can't be identified (unknown app id, games, Wine...): PIDs in
+/// `apps` whose name, launcher, what-it-plays or executable resembles the window title. Only the
+/// clearly best app counts; ties between different apps or weak matches give nothing.
+pub fn title_match_pids(win: &SharedWindow, apps: &[AudioApp]) -> Vec<u32> {
+    let title = words(&win.title);
+    let score = |a: &AudioApp| {
+        let exe = std::fs::read_link(format!("/proc/{}/exe", a.pid)).ok().and_then(|p| file_name(&p));
+        [Some(a.name.as_str()), a.launcher.as_deref(), a.title.as_deref(), exe.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|c| similarity(&title, c))
+            .fold(0.0, f64::max)
+    };
+    let scored: Vec<(f64, &AudioApp)> = apps.iter().map(|a| (score(a), a)).collect();
+    let best = scored.iter().map(|s| s.0).fold(0.0, f64::max);
+    if best < MIN_TITLE_SIMILARITY {
+        return vec![];
+    }
+    let top: Vec<&AudioApp> = scored.iter().filter(|s| s.0 == best).map(|s| s.1).collect();
+    if top.iter().any(|a| a.name != top[0].name) {
+        return vec![];
+    }
+    // Every process of that app (e.g. one stream per sound).
+    apps.iter().filter(|a| a.name == top[0].name).map(|a| a.pid).collect()
+}
+
+/// Share of a candidate's words that must appear in the window title.
+const MIN_TITLE_SIMILARITY: f64 = 0.6;
+
+/// Lowercase words of 3+ letters/digits ("hollow_knight.x86_64" -> hollow, knight, x86).
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Share of `candidate`'s words found in `title` (0 when it has no usable word).
+fn similarity(title: &[String], candidate: &str) -> f64 {
+    let cand = words(candidate);
+    if cand.is_empty() {
+        return 0.0;
+    }
+    cand.iter().filter(|w| title.contains(w)).count() as f64 / cand.len() as f64
+}
+
 /// Names (lowercase) and executable directories identifying the app owning `win`.
 fn app_keys(win: &SharedWindow) -> Option<(Vec<String>, Vec<PathBuf>)> {
     let id = win.app_id.trim_end_matches(".desktop");
@@ -396,6 +442,30 @@ mod tests {
         let w = find_window(&Variant::Variant(Box::new(data))).unwrap();
         assert_eq!(w.app_id, "firefox.desktop");
         assert_eq!(w.title, "Some video - YouTube");
+    }
+
+    #[test]
+    fn title_similarity() {
+        let app = |pid, name: &str, title: Option<&str>| AudioApp {
+            pid,
+            name: name.into(),
+            icon_name: None,
+            title: title.map(Into::into),
+            launcher: None,
+        };
+        let win = |t: &str| SharedWindow { app_id: String::new(), title: t.into() };
+        // pids that are no process, so only names/titles count
+        let apps = [
+            app(u32::MAX, "Hollow Knight", None),
+            app(u32::MAX - 1, "Brave", Some("Lofi beats – Some Channel")),
+            app(u32::MAX - 2, "Brave", None),
+        ];
+        assert_eq!(title_match_pids(&win("Hollow Knight"), &apps), [u32::MAX]);
+        assert_eq!(title_match_pids(&win("Lofi beats - YouTube — Brave"), &apps), [u32::MAX - 1, u32::MAX - 2]);
+        assert!(title_match_pids(&win("Terminal"), &apps).is_empty());
+        // Both apps match equally: ambiguous.
+        let tie = [app(1, "Game", None), app(2, "Other", Some("Game"))];
+        assert!(title_match_pids(&win("Game"), &tie).is_empty());
     }
 
     #[test]

@@ -33,10 +33,14 @@ fn main() -> anyhow::Result<()> {
     ui::install(&app, tx.clone());
     app.global::<ui::UiState>().set_manual_window_audio(real::manual_window_audio());
     app.global::<ui::UiState>().set_preview(real::preview_enabled());
-    app.global::<ui::UiState>().set_nvenc_available(media::nvenc_available());
+    app.global::<ui::UiState>().set_gpu_encoder_available(media::gpu_encoder_available());
     app.global::<ui::UiState>().set_hw_decode_available(media::hw_decode_available());
     app.global::<ui::UiState>().set_hw_decode(real::hw_decode_setting());
     media::set_hw_decode(real::hw_decode_setting());
+    app.global::<ui::UiState>().set_sounds(real::sounds_setting());
+    media::NotificationSound::set_enabled(real::sounds_setting());
+    app.global::<ui::UiState>().set_quality(real::quality_setting());
+    app.global::<ui::UiState>().set_bitrate(real::bitrate_setting());
     app.global::<ui::UiState>().set_encoder(backend::encoder_index(real::encoder_setting()));
     // Saved session: show "Connecting…" instead of the login form until the gateway is ready.
     app.global::<ui::UiState>().set_connecting(!mock && fluxer_api::load_token().is_some());

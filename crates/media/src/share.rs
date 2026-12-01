@@ -69,11 +69,12 @@ pub enum Encoder {
     Vp8,
     /// OpenH264 in software (inside libwebrtc). Constrained Baseline, packetization-mode 1.
     H264,
-    /// NVIDIA NVENC H.264 (Linux only, see [`nvenc_available`]). The CUDA context exists only
-    /// while such a share runs.
-    Nvenc,
-    /// The most stable choice for this system and size: NVENC above 720p when available,
-    /// else VP8 (see [`Encoder::resolve`]).
+    /// H.264 on the GPU (see [`gpu_encoder_available`]): NVIDIA NVENC on Linux (the CUDA context
+    /// exists only while such a share runs), a hardware Media Foundation encoder (NVIDIA, AMD,
+    /// Intel) on Windows, falling back to OpenH264 if it fails.
+    Gpu,
+    /// The most stable choice for this system and size: the GPU encoder above 720p when
+    /// available, else VP8 (see [`Encoder::resolve`]).
     Auto,
 }
 
@@ -82,18 +83,21 @@ impl Encoder {
         match self {
             Encoder::Vp8 => "VP8 (software)",
             Encoder::H264 => "H.264 (software)",
-            Encoder::Nvenc => "H.264 (NVIDIA)",
+            Encoder::Gpu if cfg!(windows) => "H.264 (GPU)",
+            Encoder::Gpu => "H.264 (NVIDIA)",
             Encoder::Auto => "Auto",
         }
     }
 
     /// The concrete encoder `Auto` stands for at `width` x `height`: VP8 up to 720p (cheap
-    /// enough everywhere, every viewer decodes it), NVENC above that when available. Others
-    /// are returned unchanged. The usual fallbacks (viewers without H.264, NVENC failing)
-    /// still apply afterwards.
+    /// enough everywhere, every viewer decodes it), the GPU encoder above that when available.
+    /// Others are returned unchanged. The usual fallbacks (viewers without H.264, the GPU
+    /// encoder failing) still apply afterwards.
     pub fn resolve(self, width: u32, height: u32) -> Encoder {
         match self {
-            Encoder::Auto if (width as u64 * height as u64) > 1280 * 720 && nvenc_available() => Encoder::Nvenc,
+            Encoder::Auto if (width as u64 * height as u64) > 1280 * 720 && gpu_encoder_available() => {
+                Encoder::Gpu
+            }
             Encoder::Auto => Encoder::Vp8,
             e => e,
         }
@@ -102,16 +106,17 @@ impl Encoder {
     fn from_u8(v: u8) -> Self {
         match v {
             1 => Encoder::H264,
-            2 => Encoder::Nvenc,
+            2 => Encoder::Gpu,
             _ => Encoder::Vp8,
         }
     }
 
     /// From libwebrtc's `encoderImplementation` stat (e.g. "libvpx", "OpenH264",
-    /// "NVIDIA H264 Encoder", possibly wrapped as "SimulcastEncoderAdapter (...)").
+    /// "NVIDIA H264 Encoder", "FluxShare Media Foundation (...)", possibly wrapped as
+    /// "SimulcastEncoderAdapter (...)").
     fn from_implementation(name: &str) -> Option<Self> {
-        if name.contains("NVIDIA") {
-            Some(Encoder::Nvenc)
+        if name.contains("NVIDIA") || name.contains("Media Foundation") {
+            Some(Encoder::Gpu)
         } else if name.contains("OpenH264") {
             Some(Encoder::H264)
         } else if name.contains("libvpx") {
@@ -122,44 +127,62 @@ impl Encoder {
     }
 }
 
-/// Whether [`Encoder::Nvenc`] can be offered: NVENC compiled in (Linux, `cuda.h` at build time)
-/// and the NVIDIA kernel driver loaded. Cheap: touches no CUDA. The real probe runs when such
-/// a share starts (falls back to VP8 if it fails).
-pub fn nvenc_available() -> bool {
+/// Whether [`Encoder::Gpu`] can be offered. Cheap: loads no GPU library. Linux: NVENC compiled in
+/// (`cuda.h` at build time) and the NVIDIA kernel driver loaded. Windows: always (Media
+/// Foundation is part of Windows). The real probe runs when such a share starts (falls back to
+/// VP8 if it fails).
+pub fn gpu_encoder_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: no arguments, returns a compile-time constant.
-        let compiled = unsafe { nvenc::fluxshare_nvenc_compiled() };
+        let compiled = unsafe { gpu::fluxshare_nvenc_compiled() };
         compiled && std::path::Path::new("/proc/driver/nvidia/version").exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     false
 }
 
-#[cfg(target_os = "linux")]
-mod nvenc {
+#[cfg(any(target_os = "linux", windows))]
+mod gpu {
     // Our webrtc-sys patch (vendor/webrtc-sys/src/video_encoder_factory.cpp).
     unsafe extern "C" {
+        #[cfg(target_os = "linux")]
         pub(super) fn fluxshare_nvenc_compiled() -> bool;
-        pub(super) fn fluxshare_nvenc_probe() -> bool;
-        pub(super) fn fluxshare_nvenc_enable(on: bool);
+        #[cfg(target_os = "linux")]
+        fn fluxshare_nvenc_probe() -> bool;
+        #[cfg(target_os = "linux")]
+        fn fluxshare_nvenc_enable(on: bool);
+        #[cfg(windows)]
+        fn fluxshare_mfenc_probe() -> bool;
+        #[cfg(windows)]
+        fn fluxshare_mfenc_enable(on: bool);
     }
 
-    /// While alive, libwebrtc's encoder factory offers NVENC (otherwise it never touches CUDA).
+    /// While alive, libwebrtc's encoder factory offers the GPU encoder (otherwise it never
+    /// touches CUDA / Media Foundation for encoding).
     pub(super) struct Guard(());
 
     impl Guard {
-        /// Probes NVENC (cuInit + a throwaway session, once per process) and enables it.
+        /// Probes the GPU encoder (once per process) and enables it. Linux: cuInit + a
+        /// throwaway NVENC session. Windows: a hardware H.264 encoder MFT is registered.
         pub(super) fn acquire() -> Option<Guard> {
-            if !super::nvenc_available() {
+            if !super::gpu_encoder_available() {
                 return None;
             }
             // SAFETY: plain calls into our C++ patch; thread-safe (function-local static, atomic).
             unsafe {
-                if !fluxshare_nvenc_probe() {
+                #[cfg(target_os = "linux")]
+                let (probe, enable) = (fluxshare_nvenc_probe, fluxshare_nvenc_enable);
+                #[cfg(windows)]
+                let (probe, enable) = (fluxshare_mfenc_probe, fluxshare_mfenc_enable);
+                if !probe() {
                     return None;
                 }
-                fluxshare_nvenc_enable(true);
+                enable(true);
             }
             Some(Guard(()))
         }
@@ -168,7 +191,12 @@ mod nvenc {
     impl Drop for Guard {
         fn drop(&mut self) {
             // SAFETY: balances the enable in `acquire`.
-            unsafe { fluxshare_nvenc_enable(false) }
+            unsafe {
+                #[cfg(target_os = "linux")]
+                fluxshare_nvenc_enable(false);
+                #[cfg(windows)]
+                fluxshare_mfenc_enable(false);
+            }
         }
     }
 }
@@ -220,9 +248,9 @@ pub(crate) struct Published {
     /// For the VP8 fallback: the handle's state and the video track's publish options.
     inner: std::sync::Weak<ShareInner>,
     video_opts: TrackPublishOptions,
-    /// Dropped after unpublishing: no new NVENC encoders after that.
-    #[cfg(target_os = "linux")]
-    _nvenc: Option<nvenc::Guard>,
+    /// Dropped after unpublishing: no new GPU encoders after that.
+    #[cfg(any(target_os = "linux", windows))]
+    _gpu: Option<gpu::Guard>,
 }
 
 impl Published {
@@ -242,7 +270,7 @@ impl Published {
     }
 
     /// The encoder stopped producing frames: publish the same source again as VP8, then drop
-    /// the broken track (and the NVENC guard). The [`ShareHandle`] keeps working unchanged.
+    /// the broken track (and the GPU encoder guard). The [`ShareHandle`] keeps working unchanged.
     pub(crate) async fn fallback_to_vp8(&mut self, room: &Room) -> Result<()> {
         let Some(inner) = self.inner.upgrade() else { return Ok(()) };
         tracing::warn!("{} produced no frames; republishing the screen share in VP8", inner.encoder().label());
@@ -263,9 +291,9 @@ impl Published {
         if let Err(e) = lp.unpublish_track(&old).await {
             tracing::warn!("unpublish {old}: {e}");
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            self._nvenc = None;
+            self._gpu = None;
         }
         inner.encoder.store(Encoder::Vp8 as u8, Ordering::Relaxed);
         self.video_opts = opts;
@@ -288,20 +316,22 @@ pub(crate) async fn publish(
         tracing::warn!("a participant cannot decode H.264; sharing in VP8");
         encoder = Encoder::Vp8;
     }
-    #[cfg(target_os = "linux")]
-    let nvenc_guard = if encoder == Encoder::Nvenc { nvenc::Guard::acquire() } else { None };
-    #[cfg(target_os = "linux")]
-    let nvenc_ok = nvenc_guard.is_some();
-    #[cfg(not(target_os = "linux"))]
-    let nvenc_ok = false;
-    if encoder == Encoder::Nvenc && !nvenc_ok {
-        tracing::warn!("NVENC unavailable; sharing in VP8");
+    #[cfg(any(target_os = "linux", windows))]
+    let gpu_guard = if encoder == Encoder::Gpu { gpu::Guard::acquire() } else { None };
+    #[cfg(any(target_os = "linux", windows))]
+    let gpu_ok = gpu_guard.is_some();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let gpu_ok = false;
+    if encoder == Encoder::Gpu && !gpu_ok {
+        tracing::warn!("GPU encoder unavailable; sharing in VP8");
         encoder = Encoder::Vp8;
     }
     let (video_codec, video_encoder) = match encoder {
         Encoder::Vp8 | Encoder::Auto => (VideoCodec::VP8, VideoEncoderBackend::Auto),
         Encoder::H264 => (VideoCodec::H264, VideoEncoderBackend::Software),
-        Encoder::Nvenc => (VideoCodec::H264, VideoEncoderBackend::Nvenc),
+        // Windows: the Media Foundation encoder is registered as the generic hardware backend.
+        Encoder::Gpu if cfg!(windows) => (VideoCodec::H264, VideoEncoderBackend::Hardware),
+        Encoder::Gpu => (VideoCodec::H264, VideoEncoderBackend::Nvenc),
     };
     let max_bitrate =
         if opts.max_bitrate == 0 { default_bitrate(opts.width, opts.height, fps) } else { opts.max_bitrate };
@@ -392,8 +422,8 @@ pub(crate) async fn publish(
         viewer_poll,
         inner: Arc::downgrade(&handle.inner),
         video_opts,
-        #[cfg(target_os = "linux")]
-        _nvenc: nvenc_guard,
+        #[cfg(any(target_os = "linux", windows))]
+        _gpu: gpu_guard,
     };
     Ok((published, handle))
 }
@@ -797,7 +827,7 @@ mod tests {
     #[test]
     fn auto_encoder() {
         assert_eq!(Encoder::Auto.resolve(1280, 720), Encoder::Vp8);
-        let hd = if nvenc_available() { Encoder::Nvenc } else { Encoder::Vp8 };
+        let hd = if gpu_encoder_available() { Encoder::Gpu } else { Encoder::Vp8 };
         assert_eq!(Encoder::Auto.resolve(1920, 1080), hd);
         assert_eq!(Encoder::H264.resolve(1920, 1080), Encoder::H264);
         assert_eq!(Encoder::Vp8.resolve(1920, 1080), Encoder::Vp8);

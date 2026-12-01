@@ -337,6 +337,28 @@ component SettingsView inherits Card {
                 }
             }
             Text {
+                text: @tr("Data use");
+                color: Theme.muted;
+                font-size: 12px;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for b[i] in [@tr("Lower"), @tr("Normal"), @tr("Higher")]: Button {
+                    text: b;
+                    primary: UiState.bitrate == i;
+                    clicked => {
+                        UiState.bitrate = i;
+                        UiState.set-bitrate(i);
+                    }
+                }
+            }
+            Text {
+                text: @tr("Higher looks sharper, but you and your viewers need faster internet. Applies to your next share.");
+                color: Theme.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            Text {
                 text: @tr("Encoder");
                 color: Theme.muted;
                 font-size: 12px;
@@ -368,9 +390,9 @@ component SettingsView inherits Card {
                     UiState.set-encoder(1);
                 }
             }
-            if UiState.nvenc-available: ChoiceRow {
-                title: @tr("H.264 on the NVIDIA GPU");
-                note: @tr("Lowest CPU use. Takes about 100 MB more memory while sharing.");
+            if UiState.gpu-encoder-available: ChoiceRow {
+                title: UiState.windows ? @tr("H.264 on the GPU") : @tr("H.264 on the NVIDIA GPU");
+                note: UiState.windows ? @tr("Lowest CPU use, best while gaming. Takes some extra memory while sharing.") : @tr("Lowest CPU use. Takes about 100 MB more memory while sharing.");
                 selected: UiState.encoder == 2;
                 clicked => {
                     UiState.encoder = 2;
@@ -381,6 +403,11 @@ component SettingsView inherits Card {
                 text: @tr("Choose share audio manually");
                 checked <=> UiState.manual-window-audio;
                 toggled => { UiState.set-manual-window-audio(self.checked); }
+            }
+            CheckBox {
+                text: @tr("Notification sounds");
+                checked <=> UiState.sounds;
+                toggled => { UiState.set-sounds(self.checked); }
             }
             if UiState.hw-decode-available: CheckBox {
                 text: @tr("Hardware video decoding");
@@ -488,6 +515,26 @@ component StreamTile inherits Rectangle {
         source: root.stream.frame;
         image-fit: contain;
     }
+    // Poor stream quality, always visible (the hover overlay repeats it in the info line).
+    if root.stream.warning != "" && !(ta.has-hover && !root.idle): Rectangle {
+        x: root.width - self.width - 8px;
+        y: 8px;
+        width: min(warning-row.preferred-width, root.width - 16px);
+        height: 22px;
+        border-radius: 11px;
+        background: #000000b0;
+        warning-row := HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            Text {
+                text: root.stream.warning;
+                color: #ffd27a;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
     // Only runs while the overlay is shown.
     Timer {
         interval: 1s;
@@ -530,7 +577,7 @@ component StreamTile inherits Rectangle {
                             overflow: elide;
                         }
                         Text {
-                            text: root.stream.info;
+                            text: root.stream.warning == "" ? root.stream.info : root.stream.info + " · " + root.stream.warning; // no-tr
                             color: #ffffffd0;
                             font-size: 11px;
                             overflow: elide;

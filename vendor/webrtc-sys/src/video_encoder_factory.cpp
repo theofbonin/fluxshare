@@ -66,6 +66,12 @@
 #include "jetson/jetson_encoder_factory.h"
 #endif
 
+#if defined(_WIN32)
+#include "api/video_codecs/video_encoder_software_fallback_wrapper.h"
+#include "modules/video_coding/codecs/h264/include/h264.h"
+#include "windows/fluxshare_mf_encoder.h"
+#endif
+
 namespace livekit_ffi {
 
 namespace {
@@ -345,6 +351,51 @@ void AddNvencFactory(
 #endif
 }
 
+#if defined(_WIN32)
+// FluxShare: hardware H.264 through a Media Foundation encoder MFT, lazy like
+// NVENC: offered (as the Hardware backend) only while a share wants it
+// (fluxshare_mfenc_enable(true)), so nothing touches Media Foundation before.
+std::atomic<int> g_mfenc_users{0};
+
+std::vector<webrtc::SdpVideoFormat> LazyMfFormats() {
+  if (g_mfenc_users.load() <= 0 || !FluxMfH264EncoderAvailable()) {
+    return {};
+  }
+  return {webrtc::SdpVideoFormat("H264", {{"profile-level-id", "42e01f"},
+                                          {"level-asymmetry-allowed", "1"},
+                                          {"packetization-mode", "1"}})};
+}
+
+class LazyMfEncoderFactory final : public webrtc::VideoEncoderFactory {
+ public:
+  std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
+    return LazyMfFormats();
+  }
+  std::vector<webrtc::SdpVideoFormat> GetImplementations() const override {
+    return LazyMfFormats();
+  }
+  std::unique_ptr<webrtc::VideoEncoder> Create(
+      const webrtc::Environment& env,
+      const webrtc::SdpVideoFormat& format) override {
+    if (LazyMfFormats().empty()) {
+      return nullptr;
+    }
+#if defined(WEBRTC_USE_H264)
+    // The MFT failing (init or mid-stream) switches to OpenH264.
+    return webrtc::CreateVideoEncoderSoftwareFallbackWrapper(
+        env,
+        webrtc::CreateH264Encoder(env,
+                                  webrtc::H264EncoderSettings::Parse(format)),
+        CreateFluxMfH264Encoder(), false);
+#else
+    (void)env;
+    (void)format;
+    return CreateFluxMfH264Encoder();
+#endif
+  }
+};
+#endif
+
 void AddVaapiFactory(
     std::vector<VideoEncoderBackendFactory>& factories,
     bool preferred) {
@@ -452,6 +503,11 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
 #endif
 
   AddJetsonFactory(factories_);
+
+#if defined(_WIN32)
+  AddBackendFactory(factories_, VideoEncoderBackend::Hardware,
+                    std::make_unique<LazyMfEncoderFactory>());
+#endif
 
   const PreferredHwEncoderConfig preferred_hw_encoder =
       GetPreferredHwEncoderConfig();
@@ -949,6 +1005,29 @@ extern "C" void fluxshare_nvenc_enable(bool on) {
     livekit_ffi::g_nvenc_users.fetch_add(1);
   } else if (livekit_ffi::g_nvenc_users.fetch_sub(1) <= 0) {
     livekit_ffi::g_nvenc_users.fetch_add(1);
+  }
+#else
+  (void)on;
+#endif
+}
+
+// FluxShare: Media Foundation hardware H.264 (Windows). Probe: whether a
+// hardware encoder MFT is registered (cached; activates none).
+extern "C" bool fluxshare_mfenc_probe() {
+#if defined(_WIN32)
+  return livekit_ffi::FluxMfH264EncoderAvailable();
+#else
+  return false;
+#endif
+}
+
+// Reference-counted: true while a share wants the MF encoder.
+extern "C" void fluxshare_mfenc_enable(bool on) {
+#if defined(_WIN32)
+  if (on) {
+    livekit_ffi::g_mfenc_users.fetch_add(1);
+  } else if (livekit_ffi::g_mfenc_users.fetch_sub(1) <= 0) {
+    livekit_ffi::g_mfenc_users.fetch_add(1);
   }
 #else
   (void)on;

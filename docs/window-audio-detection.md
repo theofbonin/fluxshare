@@ -25,7 +25,10 @@ xdg-desktop-portal-gnome 48.0, PipeWire 1.4.2, WirePlumber 0.5.8. FluxShare is n
 **Recommendation (implemented):** after the portal pick, read the window's (app id, title) from
 the permission store with our restore token; match the desktop app id to audio PIDs via the
 systemd scope, the process tree's executables and the `.desktop` entry; use those PIDs. Fall back
-to the old guess when the lookup or the match fails. Label picker rows with launcher app + MPRIS
+to the old guess when the lookup or the match fails. When no running process matches the app id
+at all (unknown app, games, Wine), the window title is compared with each playing app's name,
+launcher, MPRIS/media title and executable name (`title_match_pids`: share of the candidate's
+words found in the title, at least 60%, a single clear winner) before falling back. Label picker rows with launcher app + MPRIS
 title / PipeWire media title, and the matched app with the window title.
 
 ## Details

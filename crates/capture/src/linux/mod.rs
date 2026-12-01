@@ -5,7 +5,8 @@ mod syncobj;
 mod video;
 
 pub use apps::{
-    SharedWindow, add_media_titles, shared_window, window_audio_pids, window_process_pids,
+    SharedWindow, add_media_titles, shared_window, title_match_pids, window_audio_pids,
+    window_process_pids,
 };
 pub use audio::{
     AudioCapture, capture_all_audio_except, capture_app_audio, capture_apps_audio, list_audio_apps,

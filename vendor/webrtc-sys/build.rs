@@ -151,7 +151,7 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=dxgi");
             println!("cargo:rustc-link-lib=dylib=dwmapi");
             println!("cargo:rustc-link-lib=dylib=shcore");
-            // FluxShare: hardware H.264 decoding via Media Foundation.
+            // FluxShare: hardware H.264 decoding and encoding via Media Foundation.
             println!("cargo:rustc-link-lib=dylib=mfplat");
             println!("cargo:rustc-link-lib=dylib=mfuuid");
 
@@ -162,6 +162,7 @@ fn main() {
 
             builder
                 .file("src/windows/fluxshare_mf_decoder.cpp")
+                .file("src/windows/fluxshare_mf_encoder.cpp")
                 //.include("./vaapi-windows/DirectX-Headers-1.0/include")
                 //.include(path::PathBuf::from("./vaapi-windows/x64/include"))
                 //.file("vaapi-windows/DirectX-Headers-1.0/src/dxguids.cpp")

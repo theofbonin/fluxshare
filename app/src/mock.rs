@@ -105,7 +105,7 @@ impl Backend for MockBackend {
             user: String::new(),
             selected: String::new(),
             joined: None,
-            quality: Quality::default(),
+            quality: Quality::from_index(crate::real::quality_setting()),
             encoder: crate::real::encoder_setting(),
             manual_window_audio: crate::real::manual_window_audio(),
             login_task: None,
@@ -281,7 +281,8 @@ impl State {
                         let (w, h) = fit_16_9(*size.borrow_and_update());
                         sink.push(w, h, |px| test_pattern(px, w, h, t));
                         if t.is_multiple_of(30) {
-                            ui.send(Ev::WatchStats { user_id: id.clone(), width: 1920, height: 1080, fps: 30 });
+                            let quality = if id == "u6" { media::StreamQuality::Low } else { media::StreamQuality::Good };
+                            ui.send(Ev::WatchStats { user_id: id.clone(), width: 1920, height: 1080, fps: 30, quality });
                         }
                         t = t.wrapping_add(1);
                     }
@@ -307,6 +308,7 @@ impl State {
                 }
             }
             UiCommand::SetQuality(q) => self.quality = q,
+            UiCommand::SetBitrate(b) => tracing::debug!("mock: data use: {b:?}"),
             UiCommand::SetEncoder(e) => self.encoder = e,
             UiCommand::SetWatchVisible(v) => {
                 tracing::debug!("mock: watch view visible: {v}");

@@ -8,11 +8,44 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
     }
     if var("CARGO_CFG_TARGET_OS") == "windows" {
+        // Icon plus version info (Properties > Details): SignPath checks the product name and
+        // version of every signed file. The .rc is generated to fill in the crate version.
         println!("cargo:rerun-if-changed=fluxshare.rc");
         println!("cargo:rerun-if-changed=../packaging/windows/fluxshare.ico");
-        embed_resource::compile("fluxshare.rc", embed_resource::NONE)
+        let version = var("CARGO_PKG_VERSION");
+        let nums: Vec<&str> = version.split(['.', '-']).take(3).collect();
+        let num = format!("{},{},{},0", nums[0], nums[1], nums[2]);
+        let icon = std::path::Path::new(&var("CARGO_MANIFEST_DIR")).join("../packaging/windows/fluxshare.ico");
+        let icon = icon.to_str().unwrap().replace('\\', "/");
+        let rc = format!(
+            r#"1 ICON "{icon}"
+1 VERSIONINFO
+FILEVERSION {num}
+PRODUCTVERSION {num}
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "ProductName", "FluxShare"
+      VALUE "FileDescription", "FluxShare"
+      VALUE "OriginalFilename", "fluxshare.exe"
+      VALUE "ProductVersion", "{version}"
+      VALUE "FileVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+        );
+        let path = std::path::Path::new(&var("OUT_DIR")).join("fluxshare.rc");
+        std::fs::write(&path, rc).expect("write fluxshare.rc");
+        embed_resource::compile(&path, embed_resource::NONE)
             .manifest_required()
-            .expect("embed the FluxShare executable icon");
+            .expect("embed the FluxShare executable icon and version");
     }
     if var("CARGO_CFG_TARGET_OS") == "macos" {
         // WebRTC's static archive contains Objective-C categories (including NSString

@@ -15,7 +15,7 @@ them together.
 | `crates/media` | LiveKit side: join the voice room, E2EE, publish a share, watch streams, play their audio. |
 | `crates/capture` | Screen/window capture and per-app audio capture (PipeWire + portal on Linux, Windows.Graphics.Capture + process loopback on Windows, ScreenCaptureKit on macOS). |
 | `app` | Slint UI (`app/ui/`), the real backend (`real.rs`), a fake backend for `--mock` (`mock.rs`), translations, updater. |
-| `vendor/webrtc-sys` | Patched `webrtc-sys` with lazy NVENC and opt-in hardware decoding (see `crates/media/README.md`). |
+| `vendor/webrtc-sys` | Patched `webrtc-sys` with lazy GPU encoding (NVENC, Windows Media Foundation) and opt-in hardware decoding (see `crates/media/README.md`). |
 
 Each crate has a README with its build notes and how it differs from the original interface sketch
 below. Protocol specs and research notes are in [`docs/`](docs/README.md).

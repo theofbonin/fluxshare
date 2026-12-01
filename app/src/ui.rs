@@ -7,7 +7,8 @@ use std::time::Duration;
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::backend::{AudioChoice, BackendEvent, ChannelInfo, Quality, UiCommand, encoder_from_index};
+use crate::backend::{AudioChoice, BackendEvent, Bitrate, ChannelInfo, Quality, UiCommand, encoder_from_index};
+use crate::i18n::tr;
 
 slint::include_modules!();
 
@@ -142,7 +143,19 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         set_fullscreen(&app, !s.get_fullscreen());
         None
     });
-    on!(on_set_quality, (i), |app, s| Some(UiCommand::SetQuality(Quality::from_index(i))));
+    on!(on_set_quality, (i), |app, s| {
+        crate::real::save_quality(i);
+        Some(UiCommand::SetQuality(Quality::from_index(i)))
+    });
+    on!(on_set_sounds, (on), |app, s| {
+        media::NotificationSound::set_enabled(on);
+        crate::real::save_sounds(on);
+        None
+    });
+    on!(on_set_bitrate, (i), |app, s| {
+        crate::real::save_bitrate(i);
+        Some(UiCommand::SetBitrate(Bitrate::from_index(i)))
+    });
     on!(on_set_manual_window_audio, (on), |app, s| Some(UiCommand::SetManualWindowAudio(on)));
     on!(on_set_encoder, (i), |app, s| Some(UiCommand::SetEncoder(encoder_from_index(i))));
     on!(on_set_hw_decode, (on), |app, s| {
@@ -299,6 +312,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             }
             s.set_sharing(false);
             s.set_share_viewers(SharedString::new());
+            SHARE_VIEWERS.with_borrow_mut(Vec::clear);
             s.set_preview_frame(Image::default());
         }
         BackendEvent::WatchStarted { user_id, name, volume } => {
@@ -316,6 +330,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
                 name: name.into(),
                 frame: Image::default(),
                 info: SharedString::new(),
+                warning: SharedString::new(),
                 viewers: SharedString::new(),
                 volume: volume * 100.0,
             });
@@ -323,11 +338,16 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             mark_watched(&s);
         }
         BackendEvent::WatchEnded { user_id } => remove_stream(app, &user_id),
-        BackendEvent::WatchStats { user_id, width, height, fps } => {
+        BackendEvent::WatchStats { user_id, width, height, fps, quality } => {
             let streams = s.get_streams();
             let Some(i) = stream_index(&s, &user_id) else { return };
             let Some(mut row) = streams.row_data(i) else { return };
             row.info = format!("{width}×{height} · {fps} fps").into();
+            row.warning = match quality {
+                media::StreamQuality::Good => SharedString::new(),
+                media::StreamQuality::Low => tr!("Low quality from the streamer").into(),
+                media::StreamQuality::Unstable => tr!("Unstable connection").into(),
+            };
             streams.set_row_data(i, row);
         }
         BackendEvent::Error(e) => {
@@ -411,8 +431,11 @@ fn set_viewers(s: &UiState, channels: &[ChannelInfo]) {
     let streams = s.get_streams();
     for m in channels.iter().flat_map(|c| &c.members) {
         let names = SharedString::from(m.viewers.join(", "));
-        if m.me && m.live && s.get_share_viewers() != names {
-            s.set_share_viewers(names.clone());
+        if m.me && m.live {
+            viewer_sounds(&m.viewers);
+            if s.get_share_viewers() != names {
+                s.set_share_viewers(names.clone());
+            }
         }
         if let Some(i) = stream_index(s, &m.id)
             && let Some(mut row) = streams.row_data(i)
@@ -422,6 +445,23 @@ fn set_viewers(s: &UiState, channels: &[ChannelInfo]) {
             streams.set_row_data(i, row);
         }
     }
+}
+
+thread_local! {
+    /// Who watched our share at the last update (for the viewer joined/left sounds).
+    static SHARE_VIEWERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Plays the viewer joined/left sound when someone starts or stops watching our share.
+fn viewer_sounds(now: &[String]) {
+    SHARE_VIEWERS.with_borrow_mut(|before| {
+        if now.iter().any(|v| !before.contains(v)) {
+            media::NotificationSound::ViewerJoined.play();
+        } else if before.iter().any(|v| !now.contains(v)) {
+            media::NotificationSound::ViewerLeft.play();
+        }
+        *before = now.to_vec();
+    });
 }
 
 /// Highlights the watched members in the channel list.
@@ -645,7 +685,8 @@ mod tests {
         }
         send_channels();
         for id in ["u1", "u6", "u3"] {
-            apply(&app, BackendEvent::WatchStats { user_id: id.into(), width: 1920, height: 1080, fps: 30 });
+            let quality = if id == "u6" { media::StreamQuality::Low } else { media::StreamQuality::Good };
+            apply(&app, BackendEvent::WatchStats { user_id: id.into(), width: 1920, height: 1080, fps: 30, quality });
         }
         render(&format!("{target}/ui-grid{sfx}.png"));
         app.global::<UiState>().set_focused(1);

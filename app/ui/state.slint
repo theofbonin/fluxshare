@@ -3,7 +3,7 @@ export struct GuildItem { id: string, name: string, initials: string }
 export struct MemberItem { id: string, name: string, live: bool, me: bool, watched: bool, connecting: bool }
 // A watched stream: info = "1920×1080 · 30 fps" (source size and rate), viewers = "Bob, Carol"
 // (who watches it), volume 0..100.
-export struct StreamItem { id: string, name: string, frame: image, info: string, viewers: string, volume: float }
+export struct StreamItem { id: string, name: string, frame: image, info: string, warning: string, viewers: string, volume: float }
 export struct ChannelItem { id: string, name: string, members: [MemberItem] }
 export struct AudioAppItem { pid: int, name: string }
 export struct SourceItem { id: string, title: string }
@@ -73,10 +73,13 @@ export global UiState {
     callback apply-theme(int, bool, string, string);
     callback generate-theme(bool);
     in-out property <bool> add-server-open;        // "+" info panel (create/join servers on the web)
-    in-out property <int> quality: 0;              // 0 = 720p30, 1 = 1080p30, 2 = 1080p60
+    in-out property <int> quality: 0;              // 0 = 720p30, 1 = 1080p30, 2 = 1080p60 (saved setting)
+    in-out property <bool> sounds: true;           // "Notification sounds" (saved setting)
+    in-out property <int> bitrate: 1;              // data use: 0 = lower, 1 = normal, 2 = higher (saved setting)
     in-out property <bool> manual-window-audio;
-    in-out property <int> encoder: 3;              // 0 = VP8, 1 = H.264, 2 = NVIDIA H.264, 3 = Auto (saved setting)
-    in-out property <bool> nvenc-available;        // show the NVIDIA choice
+    in-out property <int> encoder: 3;              // 0 = VP8, 1 = H.264, 2 = GPU H.264, 3 = Auto (saved setting)
+    in-out property <bool> gpu-encoder-available;  // show the GPU choice (Linux: NVIDIA only)
+    out property <bool> windows: Platform.os == OperatingSystemType.windows; // GPU choice wording
     in-out property <bool> hw-decode;              // "Hardware video decoding" (saved setting)
     in-out property <bool> hw-decode-available;    // show that checkbox
     in-out property <int> language: 0;             // 0 = system, 1 = English, 2 = Português (saved setting)
@@ -110,6 +113,8 @@ export global UiState {
     callback toggle-fullscreen();
     callback tile-resized(string, float, float);   // StreamItem.id, physical pixels
     callback set-quality(int);
+    callback set-bitrate(int);
+    callback set-sounds(bool);
     callback set-manual-window-audio(bool);
     callback set-encoder(int);
     callback set-hw-decode(bool);

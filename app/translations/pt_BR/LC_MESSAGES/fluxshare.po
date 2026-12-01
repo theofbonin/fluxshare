@@ -123,6 +123,12 @@ msgstr "Funciona para todos os espectadores. Usa mais CPU e memória."
 msgid "About a third less CPU and memory than VP8. Falls back to VP8 if a viewer can’t play it."
 msgstr "Cerca de um terço menos CPU e memória que o VP8. Volta para o VP8 se alguém não conseguir assistir."
 
+msgid "H.264 on the GPU"
+msgstr "H.264 na GPU"
+
+msgid "Lowest CPU use, best while gaming. Takes some extra memory while sharing."
+msgstr "Menor uso de CPU, ideal para jogar. Usa um pouco mais de memória durante a transmissão."
+
 msgid "H.264 on the NVIDIA GPU"
 msgstr "H.264 na GPU NVIDIA"
 
@@ -314,3 +320,21 @@ msgstr "As novidades estão indisponíveis no app. Consulte esta versão no GitH
 
 msgid "View release on GitHub"
 msgstr "Ver versão no GitHub"
+
+msgid "Data use"
+msgstr "Uso de dados"
+
+msgid "Lower"
+msgstr "Menor"
+
+msgid "Normal"
+msgstr "Normal"
+
+msgid "Higher"
+msgstr "Maior"
+
+msgid "Higher looks sharper, but you and your viewers need faster internet. Applies to your next share."
+msgstr "Maior fica mais nítido, mas você e quem assiste precisam de internet mais rápida. Vale para a próxima transmissão."
+
+msgid "Notification sounds"
+msgstr "Sons de notificação"

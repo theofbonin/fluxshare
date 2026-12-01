@@ -17,7 +17,7 @@ Status (2026-11-29):
   Fluxer's AV1 E2EE format is custom, and H.265/VP9 are unverified.
 - So an official Chromium/Electron streamer sends **H.264** to us whenever it can encode it,
   and falls back to VP8 otherwise.
-- FluxShare streamers send VP8 by default (`Encoder::Auto`: VP8 up to 720p, NVENC H.264 above).
+- FluxShare streamers send VP8 by default (`Encoder::Auto`: VP8 up to 720p, GPU H.264 above: NVENC on Linux, Media Foundation on Windows).
 - **No change to codec negotiation is needed for hardware decoding:**
   - Linux NVDEC decodes both codecs.
   - On Windows, VP8 simply stays software-decoded. Windows has no in-box VP8 decoder MFT; the

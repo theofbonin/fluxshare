@@ -13,11 +13,28 @@ pub enum NotificationSound {
     Left,
     StreamStarted,
     StreamStopped,
+    /// Someone started watching our share.
+    ViewerJoined,
+    /// Someone stopped watching our share.
+    ViewerLeft,
+    /// The voice connection dropped (not left on purpose).
+    Disconnected,
 }
 
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl NotificationSound {
+    /// Turns every notification sound on or off (the "Notification sounds" setting).
+    pub fn set_enabled(on: bool) {
+        ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn play(self) {
         use std::sync::{OnceLock, mpsc::SyncSender};
+
+        if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
 
         static OUTPUT: OnceLock<Option<SyncSender<NotificationSound>>> = OnceLock::new();
         let output = OUTPUT.get_or_init(|| {
@@ -41,6 +58,9 @@ impl NotificationSound {
                             Self::Left => [660.0, 440.0],
                             Self::StreamStarted => [680.0, 920.0],
                             Self::StreamStopped => [920.0, 680.0],
+                            Self::ViewerJoined => [784.0, 1046.0],
+                            Self::ViewerLeft => [1046.0, 784.0],
+                            Self::Disconnected => [392.0, 262.0],
                         };
                         if let Some(output) = &player {
                             let mut pcm = Vec::with_capacity(3360 * 4);

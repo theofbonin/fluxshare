@@ -63,6 +63,9 @@ pub fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
 /// pt-BR text of the strings made in Rust. Keep `{}` placeholders in the same order.
 fn pt(en: &str) -> Option<&'static str> {
     Some(match en {
+        // watched stream quality badge (ui.rs)
+        "Low quality from the streamer" => "Qualidade baixa de quem transmite",
+        "Unstable connection" => "Conexão instável",
         // login / connection (real.rs, mock.rs)
         "Can't reach {}: {}" => "Não foi possível acessar {}: {}",
         "Your session expired. Please log in again." => "Sua sessão expirou. Entre novamente.",

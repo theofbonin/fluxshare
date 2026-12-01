@@ -36,6 +36,41 @@ impl Quality {
             Self::P1080_60 => (1920, 1080, 60),
         }
     }
+
+    /// Video bits per second for this quality and data use.
+    pub fn max_bitrate(self, b: Bitrate) -> u64 {
+        let kbps = match (self, b) {
+            (Self::P720_30, Bitrate::Low) => 2000,
+            (Self::P720_30, Bitrate::Normal) => 3000,
+            (Self::P720_30, Bitrate::High) => 5000,
+            (Self::P1080_30, Bitrate::Low) => 3000,
+            (Self::P1080_30, Bitrate::Normal) => 4500,
+            (Self::P1080_30, Bitrate::High) => 7500,
+            (Self::P1080_60, Bitrate::Low) => 4000,
+            (Self::P1080_60, Bitrate::Normal) => 6000,
+            (Self::P1080_60, Bitrate::High) => 9000,
+        };
+        kbps * 1000
+    }
+}
+
+/// "Data use" setting: more bits look sharper but need faster internet on both ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Bitrate {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl Bitrate {
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            0 => Self::Low,
+            2 => Self::High,
+            _ => Self::Normal,
+        }
+    }
 }
 
 /// Settings order of the encoder choices (index in the UI).
@@ -43,7 +78,7 @@ pub fn encoder_from_index(i: i32) -> media::Encoder {
     match i {
         0 => media::Encoder::Vp8,
         1 => media::Encoder::H264,
-        2 => media::Encoder::Nvenc,
+        2 => media::Encoder::Gpu,
         _ => media::Encoder::Auto,
     }
 }
@@ -52,7 +87,7 @@ pub fn encoder_index(e: media::Encoder) -> i32 {
     match e {
         media::Encoder::Vp8 => 0,
         media::Encoder::H264 => 1,
-        media::Encoder::Nvenc => 2,
+        media::Encoder::Gpu => 2,
         media::Encoder::Auto => 3,
     }
 }
@@ -62,7 +97,8 @@ pub fn encoder_name(e: media::Encoder) -> &'static str {
     match e {
         media::Encoder::Vp8 => "VP8",
         media::Encoder::H264 => "H.264",
-        media::Encoder::Nvenc => "NVIDIA H.264",
+        media::Encoder::Gpu if cfg!(windows) => "GPU H.264",
+        media::Encoder::Gpu => "NVIDIA H.264",
         media::Encoder::Auto => crate::i18n::tr!("Auto"),
     }
 }
@@ -109,7 +145,10 @@ pub enum UiCommand {
     SetStreamVolume { id: String, volume: f32 },
     /// Physical pixel size of a stream's tile; scale its decoded frames to fit inside it.
     TileSize { id: String, width: u32, height: u32 },
+    /// Saved in settings.
     SetQuality(Quality),
+    /// Data use for the next share (saved in settings).
+    SetBitrate(Bitrate),
     /// Video encoder for the next share (saved in settings).
     SetEncoder(media::Encoder),
     /// The watch view is visible (false: covered by settings/a picker, or window minimized).
@@ -197,8 +236,8 @@ pub enum BackendEvent {
     /// A stream was added; `volume` = its remembered volume (0.0 ..= 1.0).
     WatchStarted { user_id: String, name: String, volume: f32 },
     WatchEnded { user_id: String },
-    /// Source size and frame rate of a watched stream (about once a second, when changed).
-    WatchStats { user_id: String, width: u32, height: u32, fps: u32 },
+    /// Source size, frame rate and quality of a watched stream (about once a second, when changed).
+    WatchStats { user_id: String, width: u32, height: u32, fps: u32, quality: media::StreamQuality },
     Error(String),
 }
 
@@ -336,9 +375,12 @@ mod tests {
     #[test]
     fn defaults_and_encoder_status() {
         assert_eq!(Quality::default(), Quality::P720_30);
+        assert_eq!(Bitrate::default(), Bitrate::from_index(1));
+        assert_eq!(Quality::P720_30.max_bitrate(Bitrate::Normal), 3_000_000);
         assert_eq!(encoder_from_index(encoder_index(Encoder::Auto)), Encoder::Auto);
         assert_eq!(encoder_status(Encoder::Vp8, Encoder::Vp8), "VP8");
         assert_eq!(encoder_status(Encoder::Auto, Encoder::Vp8), "Auto → VP8");
-        assert_eq!(encoder_status(Encoder::Nvenc, Encoder::Vp8), "NVIDIA H.264 → VP8");
+        let gpu = if cfg!(windows) { "GPU H.264 → VP8" } else { "NVIDIA H.264 → VP8" };
+        assert_eq!(encoder_status(Encoder::Gpu, Encoder::Vp8), gpu);
     }
 }

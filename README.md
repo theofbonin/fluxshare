@@ -6,14 +6,19 @@ and watch other people's streams. Rust + Slint (software renderer) + LiveKit. ~2
 
 > FluxShare is an unofficial, community-made app. It is not made by, endorsed by or affiliated with Fluxer.
 
-Settings: stream quality (720p30 by default / 1080p30 / 1080p60), encoder (Auto by default, VP8,
-H.264, or H.264 on an NVIDIA GPU on Linux), manual audio picker, and an optional preview of
-your own stream. Auto = VP8 at 720p; at 1080p the NVIDIA encoder when there is one, else VP8. The
-status line shows what is really used (e.g. "Auto → VP8"). If H.264/NVIDIA stops producing frames
-mid-share, the stream is republished in VP8 within a few seconds.
+Settings (all saved): stream quality (720p30 by default / 1080p30 / 1080p60), data use (lower / normal /
+higher bitrate: sharper picture, needs faster internet), encoder (Auto by default, VP8,
+H.264, or H.264 on the GPU: NVIDIA on Linux, any GPU on Windows), manual audio picker, and an optional
+preview of your own stream. Auto = VP8 at 720p; at 1080p the GPU encoder when there is one, else VP8. The
+status line shows what is really used (e.g. "Auto → VP8"). If H.264/GPU stops producing frames
+mid-share, the stream is republished in VP8 within a few seconds (Windows first tries software H.264).
 "Hardware video decoding" (off by default) decodes watched streams on the GPU (Linux: NVIDIA
 NVDEC; Windows: Media Foundation/DXVA, H.264): less CPU, ~100 MB more RAM while watching, automatic
 fallback to software decoding. See `docs/gpu-decoding.md`.
+
+Notification sounds (can be turned off): you or others join/leave the channel, a stream starts/stops,
+someone starts/stops watching your stream, the connection drops. Watched streams show a badge when
+the picture arrives in low quality (streamer's side) or the connection loses packets.
 
 Language: English or Brazilian Portuguese, following the system language; change it in Settings.
 
@@ -123,11 +128,12 @@ Windows 10 2004 (build 19041) or newer; Windows 11 recommended (no yellow captur
 ## Known limitations
 
 - Tested on Linux (GNOME/Wayland) and Windows. Other Linux desktops should work but are less tested; macOS is a preview.
-- Publishes VP8 or H.264 (NVIDIA hardware encoding on Linux only); watches VP8/H.264 streams.
+- Publishes VP8 or H.264 (GPU encoding: NVIDIA only on Linux; Windows not yet tested on real hardware); watches VP8/H.264 streams.
 - Channels pinned to P2P calls are not supported (shown as "P2P, unsupported").
-- Window shares on Linux: the portal does not say which app owns the window, so the audio app is guessed (or picked manually).
+- Window shares on Linux: the portal does not say which app owns the window. On GNOME it is found from the window's
+  app id, else by comparing the window title with the playing apps' names and titles; otherwise guessed (or picked manually).
 - Quality presets above 720p30 are not checked against your Fluxer plan (official clients cap free accounts at 720p30).
-- Watching one stream at a time; no microphone/voice chat (you join muted).
+- No microphone/voice chat (you join muted).
 
 ## Reporting bugs
 
@@ -139,6 +145,21 @@ in a terminal; Windows: debug logs need a debug build, see [CONTRIBUTING.md](CON
 
 Building from source, checks, translations and releases: [CONTRIBUTING.md](CONTRIBUTING.md).
 How the code is organized: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Code signing policy
+
+Windows releases are signed. Free code signing provided by [SignPath.io](https://about.signpath.io),
+certificate by [SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [members of this repository](https://github.com/theofbonin/fluxshare/graphs/contributors)
+  ([@theofbonin](https://github.com/theofbonin)); every change from others is reviewed in a pull request.
+- Approvers: [@theofbonin](https://github.com/theofbonin) approves every signing request.
+- Only FluxShare's own `fluxshare.exe`, built from this repository by GitHub Actions, is signed.
+
+Privacy: this program will not transfer any information to other networked systems unless
+specifically requested by the user or the person installing or operating it. It connects only to
+Fluxer (what you log in to) and GitHub (update check, can be turned off); see
+[Privacy and your data](#privacy-and-your-data).
 
 ## License
 

@@ -1,7 +1,7 @@
 //! Watching: subscribe to a participant's screen share, decode to I420 scaled to the view
 //! size (latest frame only), play its audio.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures_util::StreamExt;
@@ -28,6 +28,8 @@ pub(crate) struct Shared {
     volume: Arc<AtomicU32>,
     /// Peak |sample| of the last received 10 ms of audio, f32 bits, 0..1.
     peak: AtomicU32,
+    /// [`StreamQuality`] as u8.
+    quality: AtomicU8,
     slot: Mutex<Option<WatchFrame>>,
     notify: Notify,
     closed: AtomicBool,
@@ -46,6 +48,7 @@ impl Shared {
             frames: AtomicU64::new(0),
             volume: Arc::new(AtomicU32::new(1f32.to_bits())),
             peak: AtomicU32::new(0),
+            quality: AtomicU8::new(StreamQuality::Good as u8),
             slot: Mutex::new(None),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
@@ -118,6 +121,7 @@ async fn video_loop(shared: Weak<Shared>, track: RemoteVideoTrack) {
     let counts = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
     let _stats = std::env::var_os("FLUXSHARE_STATS")
         .map(|_| AbortOnDrop(tokio::spawn(log_stats(track.clone(), counts.clone())).abort_handle()));
+    let _quality = AbortOnDrop(tokio::spawn(watch_quality(track.clone(), shared.clone())).abort_handle());
     while let Some(frame) = stream.next().await {
         let Some(shared) = shared.upgrade() else { break };
         counts.0.fetch_add(1, Ordering::Relaxed);
@@ -144,12 +148,78 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// How a watched stream arrives, judged from the receive stats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamQuality {
+    Good = 0,
+    /// The streamer's encoder compresses hard (high quantizer): blocky or blurry picture,
+    /// usually too little bandwidth on the streamer's side.
+    Low = 1,
+    /// Packets get lost: a bad connection somewhere between.
+    Unstable = 2,
+}
+
+/// Every 2 s, sets `shared.quality` from the receive stats. A state must hold for two samples
+/// in a row before it is shown, so single hiccups don't make the badge flicker.
+async fn watch_quality(track: RemoteVideoTrack, shared: Weak<Shared>) {
+    use livekit::webrtc::stats::RtcStats;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    // (qp_sum, frames_decoded, packets_received, packets_lost). Freezes don't count: a still
+    // screen legitimately sends few frames.
+    let mut prev: Option<(u64, u32, u64, i64)> = None;
+    let mut last = StreamQuality::Good;
+    loop {
+        tick.tick().await;
+        let Ok(stats) = track.get_stats().await else { continue };
+        let Some(r) = stats.iter().find_map(|s| match s {
+            RtcStats::InboundRtp(r) if r.stream.kind == "video" => Some(r),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let (i, rx) = (&r.inbound, &r.received);
+        let now = (i.qp_sum, i.frames_decoded, rx.packets_received, rx.packets_lost);
+        let Some(p) = prev.replace(now) else { continue };
+        let Some(shared) = shared.upgrade() else { break };
+        if shared.paused.load(Ordering::Relaxed) {
+            last = StreamQuality::Good;
+            shared.quality.store(StreamQuality::Good as u8, Ordering::Relaxed);
+            continue;
+        }
+        let frames = now.1.saturating_sub(p.1);
+        // Average quantizer; hardware decoders may not report it (qp_sum stays 0).
+        let qp = (frames > 0).then(|| now.0.saturating_sub(p.0) as f64 / frames as f64);
+        let h264 = i.decoder_implementation.to_lowercase().contains("264")
+            || stats.iter().any(|s| matches!(s, RtcStats::Codec(c) if c.rtc.id == r.stream.codec_id && c.codec.mime_type.to_lowercase().contains("h264")));
+        let lost = now.3.saturating_sub(p.3).max(0) as f64;
+        let total = now.2.saturating_sub(p.2) as f64 + lost;
+        let q = if total > 0.0 && lost / total > MAX_LOSS {
+            StreamQuality::Unstable
+        } else if qp.is_some_and(|qp| qp > if h264 { H264_HIGH_QP } else { VP8_HIGH_QP }) {
+            StreamQuality::Low
+        } else {
+            StreamQuality::Good
+        };
+        if q == last {
+            shared.quality.store(q as u8, Ordering::Relaxed);
+        }
+        last = q;
+    }
+}
+
+/// Average quantizer above which the picture looks blocky: a bit below libwebrtc's quality
+/// scaler high marks (VP8 95, H.264 37). `FLUXSHARE_STATS=1` logs the qp for tuning.
+const VP8_HIGH_QP: f64 = 85.0;
+const H264_HIGH_QP: f64 = 35.0;
+/// Packet loss share over 2 s that counts as an unstable connection.
+const MAX_LOSS: f64 = 0.03;
+
 /// Logs per-2s deltas: what arrives from the network, what gets decoded, what the UI takes.
 async fn log_stats(track: RemoteVideoTrack, counts: Arc<(AtomicU64, AtomicU64)>) {
     use livekit::webrtc::stats::RtcStats;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
     let start = std::time::Instant::now();
-    let mut prev: Option<(f64, u64, i64, u64, u32, u32, u32, u32, u32, f64, u64, u64)> = None;
+    let mut prev: Option<(f64, u64, i64, u64, u32, u32, u32, u32, u32, f64, u64, u64, u64)> = None;
     loop {
         tick.tick().await;
         let Ok(stats) = track.get_stats().await else { continue };
@@ -183,13 +253,14 @@ async fn log_stats(track: RemoteVideoTrack, counts: Arc<(AtomicU64, AtomicU64)>)
             i.total_freeze_duration,
             i.bytes_received,
             counts.0.load(Ordering::Relaxed) * 1_000_000 + counts.1.load(Ordering::Relaxed),
+            i.qp_sum,
         );
         if let Some(p) = prev {
             let dt = (now.0 - p.0).max(0.001);
             let (got, ovr) = (now.11 / 1_000_000 - p.11 / 1_000_000, now.11 % 1_000_000 - p.11 % 1_000_000);
             tracing::warn!(
                 "stats: {}x{} {:.0}fps recv={:.0}fps dec={:.0}fps app={:.0}fps ui_skip={:.0}fps drop={} kbps={:.0} \
-                 pkts={} lost={} nack={} pli={} freezes={} freeze_s={:.2} jitter={:.0}ms jb={:.0}ms rtt={:.0}ms avail_in={:.0}kbps dec={}",
+                 pkts={} lost={} nack={} pli={} freezes={} freeze_s={:.2} jitter={:.0}ms jb={:.0}ms rtt={:.0}ms avail_in={:.0}kbps qp={:.0} dec={}",
                 i.frame_width,
                 i.frame_height,
                 i.frames_per_second,
@@ -209,6 +280,7 @@ async fn log_stats(track: RemoteVideoTrack, counts: Arc<(AtomicU64, AtomicU64)>)
                 if i.jitter_buffer_emitted_count > 0 { i.jitter_buffer_delay / i.jitter_buffer_emitted_count as f64 * 1000.0 } else { 0.0 },
                 rtt,
                 avail_in,
+                (now.12 - p.12) as f64 / (now.4 - p.4).max(1) as f64,
                 i.decoder_implementation,
             );
         }
@@ -396,6 +468,15 @@ impl WatchHandle {
     /// Playback volume, 1.0 = unchanged, 0.0 = muted.
     pub fn set_volume(&self, volume: f32) {
         self.shared.volume.store(volume.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// How the stream currently arrives (updated every 2 s).
+    pub fn quality(&self) -> StreamQuality {
+        match self.shared.quality.load(Ordering::Relaxed) {
+            1 => StreamQuality::Low,
+            2 => StreamQuality::Unstable,
+            _ => StreamQuality::Good,
+        }
     }
 
     /// Peak level (0..1) of the last 10 ms of received screen-share audio, before volume.

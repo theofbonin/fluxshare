@@ -19,7 +19,7 @@ Spec: `docs/protocol-voice-screenshare.md`.
   1. `build.rs` also finds `cuda.h` in `~/.local/cuda` (headers only; `CUDA_HOME` still wins).
      Without `cuda.h` the build simply has no NVENC (`nvenc_available()` = false).
   2. `video_encoder_factory.cpp`: the NVENC factory is a lazy proxy. Nothing touches CUDA
-     until a share asks for `Encoder::Nvenc` (`fluxshare_nvenc_probe/enable`, called from
+     until a share asks for `Encoder::Gpu` (`fluxshare_nvenc_probe/enable`, called from
      `share.rs`); each NVENC encoder owns its own factory, so the CUDA context lives exactly
      as long as the encoder. NVENC uses NVENC-chosen H.264 levels (SDP's 3.1 rejected 1080p60).
   3. `video_decoder_factory.cpp`: upstream's NVDEC factory only with `LK_ENABLE_NVDEC` (it kept a
@@ -31,6 +31,14 @@ Spec: `docs/protocol-voice-screenshare.md`.
   Result: viewers/idle pay nothing; an NVENC share costs ~+110 MB VmRSS while it runs (1080p60
   publisher peak 257 → 179 MB with the tuned environment), and ~+25-30 MB stays after it ends
   (CUDA driver state from `cuInit`, cannot be undone).
+- **Windows GPU encoding: Media Foundation, lazy.** `Encoder::Gpu` on Windows uses
+  `src/windows/fluxshare_mf_encoder.cpp`: the first hardware H.264 encoder MFT (NVIDIA, AMD,
+  Intel) that accepts the settings, low-latency CBR, Constrained Baseline, no B-frames,
+  keyframes on request, NV12 input in system memory. Registered in `video_encoder_factory.cpp`
+  as the `Hardware` backend, offered only while a share wants it (`fluxshare_mfenc_probe/enable`;
+  the probe only enumerates MFTs). Wrapped in libwebrtc's software fallback: if the MFT fails
+  (init or mid-stream) the share continues in OpenH264; no frames at all still republishes in
+  VP8. Memory cost not measured yet; not yet run on real Windows.
 
 ## Hardware video decoding (opt-in)
 

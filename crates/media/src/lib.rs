@@ -17,8 +17,8 @@ use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::prelude::*;
 use tokio::sync::mpsc;
 
-pub use share::{Encoder, PixelFormat, PreviewHandle, ShareHandle, ShareOptions, VideoFrame, nvenc_available};
-pub use watch::{WatchFrame, WatchHandle};
+pub use share::{Encoder, PixelFormat, PreviewHandle, ShareHandle, ShareOptions, VideoFrame, gpu_encoder_available};
+pub use watch::{StreamQuality, WatchFrame, WatchHandle};
 
 /// libwebrtc (linked statically by this crate) ships weak `pw_*` stubs that override
 /// libpipewire's symbols in the final binary and crash until they are loaded. Call this once

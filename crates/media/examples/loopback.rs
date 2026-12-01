@@ -4,7 +4,7 @@
 //! checks frame size, colours and audio level.
 //!
 //!   cargo run -p media --example loopback -- [both|pub|sub] [--wrong-key] [--disable-e2ee] [--preview] [--secs N] [--url ws://..]
-//!       [--src WxH] [--out WxH] [--fps N] [--encoder vp8|h264|nvenc|auto] [--hwdec]
+//!       [--src WxH] [--out WxH] [--fps N] [--encoder vp8|h264|gpu|auto] [--hwdec]
 //!
 //! --preview: "pub" also runs the self-preview (15 fps, 320x180, converted to RGBA).
 //! --nv12: "pub" pushes the test pattern as NV12 instead of BGRx.
@@ -73,7 +73,7 @@ fn args() -> Args {
             "--encoder" => {
                 a.encoder = match it.next().as_deref() {
                     Some("h264") => Encoder::H264,
-                    Some("nvenc") => Encoder::Nvenc,
+                    Some("nvenc" | "gpu") => Encoder::Gpu,
                     Some("auto") => Encoder::Auto,
                     _ => Encoder::Vp8,
                 }

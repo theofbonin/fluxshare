@@ -133,6 +133,21 @@ Run it from another branch (`--ref BRANCH`) for a dry run: everything is built, 
 The Flatpak signing key is the repository secret `FLATPAK_GPG_KEY`
 (`gpg --homedir ~/.config/fluxshare-release/gnupg --armor --export-secret-keys | gh secret set FLATPAK_GPG_KEY`).
 
+### Windows code signing
+
+The release workflow sends the Windows `.exe` to [SignPath](https://signpath.io) (free for open
+source via SignPath Foundation) and waits up to 2 h for the signing request to be approved on
+signpath.io, then publishes the signed file. One-time setup, after the project is accepted:
+
+1. SignPath: link the predefined *GitHub.com* trusted build system to the project, install the
+   SignPath GitHub App on this repository, paste `packaging/signpath/artifact-configuration.xml`
+   as the project's artifact configuration, and create a CI user with an API token.
+2. GitHub repository settings: secret `SIGNPATH_API_TOKEN`; variable `SIGNPATH_ORGANIZATION_ID`
+   (and `SIGNPATH_PROJECT_SLUG` / `SIGNPATH_POLICY_SLUG` if not `fluxshare` / `release-signing`).
+
+Without `SIGNPATH_ORGANIZATION_ID` (and on dry runs) the `.exe` is published unsigned. The `.exe`
+carries its product name and version (`app/build.rs`), which SignPath checks.
+
 Locally instead: `packaging/build-release.sh` builds everything into `dist/` (Linux binary → tar.gz,
 .deb, Flatpak bundle; Windows .exe via `cargo xwin`), then upload with `gh release create vX.Y.Z dist/*`.
 
