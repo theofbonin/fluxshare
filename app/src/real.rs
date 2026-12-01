@@ -1568,6 +1568,7 @@ fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
 
 const MANUAL_WINDOW_AUDIO: &str = "manual_window_audio";
 const HW_DECODE: &str = "hw_decode";
+const GPU_CAPTURE: &str = "gpu_capture";
 const PREVIEW: &str = "preview";
 /// `volume.<user id>=0.75`: remembered volume of a streamer.
 const STREAM_VOLUME: &str = "volume.";
@@ -1663,6 +1664,15 @@ pub fn hw_decode_setting() -> bool {
 
 pub fn save_hw_decode(on: bool) {
     save_setting(HW_DECODE, on);
+}
+
+/// "GPU screen capture" setting (Linux; default: on).
+pub fn gpu_capture_setting() -> bool {
+    setting_value(GPU_CAPTURE).as_deref() != Some("false")
+}
+
+pub fn save_gpu_capture(on: bool) {
+    save_setting(GPU_CAPTURE, on);
 }
 
 /// Remembered volume of a streamer (0.0 ..= 1.0), if any.

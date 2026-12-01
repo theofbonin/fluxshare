@@ -224,6 +224,16 @@ void PeerConnection::remove_track(std::shared_ptr<RtpSender> sender) const {
   auto error = peer_connection_->RemoveTrackOrError(sender->rtc_sender());
   if (!error.ok())
     throw BridgeException(serialize_error(to_error(error)));
+  // FluxShare: livekit adds a new transceiver for every publish and never reuses or stops the
+  // old one, so each stopped share kept its send stream (audio encoder thread, buffers) alive
+  // for the rest of the call. Stopping it frees that on the next negotiation, and libwebrtc
+  // recycles the rejected m-line for the next publish.
+  for (auto transceiver : peer_connection_->GetTransceivers()) {
+    if (transceiver->sender() == sender->rtc_sender()) {
+      transceiver->StopStandard();
+      break;
+    }
+  }
 }
 
 void PeerConnection::get_stats(

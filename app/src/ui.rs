@@ -163,6 +163,12 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         crate::real::save_hw_decode(on);
         None
     });
+    on!(on_set_gpu_capture, (on), |app, s| {
+        #[cfg(target_os = "linux")]
+        capture::set_gpu_capture(on);
+        crate::real::save_gpu_capture(on);
+        None
+    });
     on!(on_set_language, (i), |app, s| {
         crate::i18n::apply(i);
         crate::real::save_language(i);

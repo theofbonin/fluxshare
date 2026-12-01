@@ -37,6 +37,10 @@ fn main() -> anyhow::Result<()> {
     app.global::<ui::UiState>().set_hw_decode_available(media::hw_decode_available());
     app.global::<ui::UiState>().set_hw_decode(real::hw_decode_setting());
     media::set_hw_decode(real::hw_decode_setting());
+    app.global::<ui::UiState>().set_gpu_capture_available(cfg!(target_os = "linux"));
+    app.global::<ui::UiState>().set_gpu_capture(real::gpu_capture_setting());
+    #[cfg(target_os = "linux")]
+    capture::set_gpu_capture(real::gpu_capture_setting());
     app.global::<ui::UiState>().set_sounds(real::sounds_setting());
     media::NotificationSound::set_enabled(real::sounds_setting());
     app.global::<ui::UiState>().set_quality(real::quality_setting());

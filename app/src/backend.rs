@@ -346,6 +346,14 @@ pub struct FrameSink {
 impl FrameSink {
     /// `fill` writes `width * height` tightly packed RGBA pixels (stride = width * 4).
     pub fn push(&mut self, width: u32, height: u32, fill: impl FnOnce(&mut [u8])) {
+        // A frame the UI has not picked up yet (the newest one in `bufs`) is overwritten in
+        // place: writing the other buffer would copy it while the UI still shows it, so a UI
+        // that falls behind would hold a third full-size frame.
+        let pending = self.slot.lock().unwrap().take();
+        if pending.is_some() {
+            self.next ^= 1;
+        }
+        drop(pending);
         let mut buf = match self.bufs[self.next].take() {
             Some(b) if b.width() == width && b.height() == height => b,
             _ => Frame::new(width, height),

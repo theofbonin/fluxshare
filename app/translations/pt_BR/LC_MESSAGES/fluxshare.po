@@ -144,6 +144,12 @@ msgstr "Decodificação de vídeo por hardware"
 msgid "Less CPU while watching, but about 100 MB more memory. Applies to the next stream you open."
 msgstr "Menos CPU ao assistir, mas cerca de 100 MB a mais de memória. Vale a partir da próxima transmissão que você abrir."
 
+msgid "GPU screen capture"
+msgstr "Captura de tela pela GPU"
+
+msgid "Smoother desktop while sharing, but up to about 45 MB more memory. Applies to the next share."
+msgstr "Área de trabalho mais fluida ao transmitir, mas até cerca de 45 MB a mais de memória. Vale a partir da próxima transmissão."
+
 msgid "Language"
 msgstr "Idioma"
 

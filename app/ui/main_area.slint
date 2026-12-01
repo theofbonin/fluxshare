@@ -420,6 +420,17 @@ component SettingsView inherits Card {
                 font-size: 11px;
                 wrap: word-wrap;
             }
+            if UiState.gpu-capture-available: CheckBox {
+                text: @tr("GPU screen capture");
+                checked <=> UiState.gpu-capture;
+                toggled => { UiState.set-gpu-capture(self.checked); }
+            }
+            if UiState.gpu-capture-available: Text {
+                text: @tr("Smoother desktop while sharing, but up to about 45 MB more memory. Applies to the next share.");
+                color: Theme.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
             Text {
                 text: @tr("Language");
                 color: Theme.muted;

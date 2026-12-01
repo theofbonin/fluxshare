@@ -12,4 +12,4 @@ pub use audio::{
     AudioCapture, capture_all_audio_except, capture_app_audio, capture_apps_audio, list_audio_apps,
     playing_audio_apps,
 };
-pub use video::{Capture, pick};
+pub use video::{Capture, pick, set_gpu_capture};

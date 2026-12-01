@@ -36,6 +36,16 @@ use super::egl::{self, Egl, Plane};
 use super::syncobj::SyncObj;
 use crate::{Frame, SourceKind};
 
+static GPU_CAPTURE: AtomicBool = AtomicBool::new(true);
+
+/// "GPU screen capture" setting (default on): read frames from the GPU (DMA-BUF + EGL).
+/// Off, the compositor copies them into shared memory instead: the GPU driver is not loaded
+/// (~45 MB less with NVIDIA), but the compositor does the readback on its own main thread.
+/// Applies to captures started afterwards.
+pub fn set_gpu_capture(on: bool) {
+    GPU_CAPTURE.store(on, Ordering::Relaxed);
+}
+
 /// A screen or window chosen in the portal picker. Dropping it (or `stop`) ends the cast.
 pub struct Capture {
     session: Option<Session<Screencast>>,
@@ -383,6 +393,10 @@ impl State {
     fn init_dmabuf(&mut self) {
         if std::env::var_os("FLUXSHARE_NO_DMABUF").is_some_and(|v| v != "0") {
             tracing::info!("DMA-BUF disabled by FLUXSHARE_NO_DMABUF");
+            return;
+        }
+        if !GPU_CAPTURE.load(Ordering::Relaxed) {
+            tracing::info!("DMA-BUF disabled by the GPU capture setting");
             return;
         }
         match Egl::new() {
