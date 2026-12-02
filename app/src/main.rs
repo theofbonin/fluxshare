@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
         backend::spawn(mock::MockBackend::new(demo), rx, tx.clone(), sink)?.0
     } else {
         let (done, rt) = backend::spawn(real::RealBackend, rx, tx.clone(), sink)?;
-        update::start(&app, &rt, tx.clone(), cfg!(any(target_os = "linux", windows)) && update::enabled(&args));
+        update::start(&app, &rt, tx.clone(), update::enabled(&args));
         done
     };
 

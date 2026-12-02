@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "capture"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -1452,7 +1452,7 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
 name = "fluxer-api"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1468,12 +1468,13 @@ dependencies = [
 
 [[package]]
 name = "fluxshare"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "capture",
  "embed-resource",
  "fluxer-api",
+ "libc",
  "media",
  "png",
  "reqwest",
@@ -1482,6 +1483,7 @@ dependencies = [
  "slint",
  "slint-build",
  "sys-locale",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3266,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "futures-util",

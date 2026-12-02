@@ -76,7 +76,7 @@ your install type, verifies it against the release's `SHA256SUMS`, installs it a
 - **.deb**: runs `pkexec apt-get install` (asks for your password). If that fails, the error shows where the downloaded package is.
 - **tar.gz**: replaces the binary if its folder is writable, otherwise opens the release page.
 - **Flatpak**: no in-app updates (no check is made); use `flatpak update` or GNOME Software.
-- **macOS**: no in-app updates yet; download new versions from Releases.
+- **macOS (Apple Silicon)**: use the in-app update button in `FluxShare.app` to install a newer macOS release and restart. If the app's location cannot be updated, the button opens the release page. Install the first version with this feature from Releases.
 
 Disable with `--no-update-check` or `FLUXSHARE_NO_UPDATE_CHECK=1`.
 
