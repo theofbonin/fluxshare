@@ -21,6 +21,10 @@ slint = { version = "1.19", default-features = false, features = ["std", "compat
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+libc = "0.2"
+tempfile = "3"
+
 [build-dependencies]
 slint-build = "1.19"
 embed-resource = "3"

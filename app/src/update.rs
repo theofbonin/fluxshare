@@ -3,12 +3,13 @@
 //! for this install type, and on click checks again and downloads the newest one (streamed to
 //! disk), verifies it against the release's SHA256SUMS and installs it:
 //! - Windows: swap the running exe (old one renamed to `<exe>.old`, deleted on next start).
+//! - macOS: replace the signed app bundle atomically.
 //! - .deb (`/usr/bin/fluxshare` owned by dpkg): `pkexec apt-get install -y <deb>`.
 //! - Other Linux: replace the binary in place if its directory is writable, else open the release
 //!   page. Flatpak: no self-update (no check at all).
 //!
 //! Then the app quits through the normal path (leaves voice) and [`relaunch_if_requested`]
-//! starts the new binary with the same arguments.
+//! starts the new app with the same arguments.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,17 +25,22 @@ use crate::backend::UiCommand;
 use crate::i18n::tr;
 use crate::ui::{AppWindow, UiState};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod macos;
+
 const REPO: &str = "theofbonin/fluxshare";
 const CHECK_EVERY: Duration = Duration::from_secs(3600);
 const USER_AGENT: &str = concat!("FluxShare/", env!("CARGO_PKG_VERSION"));
 
 static INSTALLING: AtomicBool = AtomicBool::new(false);
-/// Binary to start once the app has shut down (set after a successful install).
+/// Executable or app bundle to start once the app has shut down.
 static RELAUNCH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Windows,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Macos,
     Deb,
     Standalone,
 }
@@ -113,11 +119,19 @@ pub fn start(app: &AppWindow, rt: &tokio::runtime::Handle, quit: UnboundedSender
     });
 }
 
-/// Called by main after shutdown: starts the updated binary with the same arguments.
+/// Called by main after shutdown: starts the updated app with the same arguments.
 pub fn relaunch_if_requested() {
-    let Some(exe) = RELAUNCH.lock().unwrap().take() else { return };
-    if let Err(e) = Command::new(&exe).args(std::env::args_os().skip(1)).spawn() {
-        tracing::warn!("could not restart {}: {e}", exe.display());
+    let Some(path) = RELAUNCH.lock().unwrap().take() else { return };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut command = macos::relaunch(&path, std::env::args_os().skip(1));
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let mut command = {
+        let mut command = Command::new(&path);
+        command.args(std::env::args_os().skip(1));
+        command
+    };
+    if let Err(e) = command.spawn() {
+        tracing::warn!("could not restart {}: {e}", path.display());
     }
 }
 
@@ -130,12 +144,18 @@ fn current_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// None: no self-update (Flatpak, macOS: there is no macOS update path yet).
+/// None for install types without a matching self-update asset.
 async fn kind() -> Option<Kind> {
     if cfg!(windows) {
         return Some(Kind::Windows);
     }
-    if cfg!(target_os = "macos") || std::env::var_os("FLATPAK_ID").is_some() {
+    if cfg!(target_os = "macos") {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return std::env::current_exe().ok().and_then(|exe| macos::bundle(&exe).map(|_| Kind::Macos));
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        return None;
+    }
+    if std::env::var_os("FLATPAK_ID").is_some() {
         return None;
     }
     let deb = std::env::current_exe().is_ok_and(|e| e == Path::new("/usr/bin/fluxshare"))
@@ -155,6 +175,8 @@ async fn kind() -> Option<Kind> {
 fn asset_name(kind: Kind, version: &str) -> String {
     match kind {
         Kind::Windows => format!("fluxshare-{version}-windows-x64.exe"),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Kind::Macos => format!("fluxshare-{version}-macos-arm64.tar.gz"),
         Kind::Deb => format!("fluxshare-{version}-amd64.deb"),
         Kind::Standalone => format!("fluxshare-{version}-linux-x64.tar.gz"),
     }
@@ -254,8 +276,8 @@ async fn install(version: String, app: slint::Weak<AppWindow>, quit: UnboundedSe
         _ => version,
     };
     match install_for(&version, &status).await {
-        Ok(Some(exe)) => {
-            *RELAUNCH.lock().unwrap() = Some(exe);
+        Ok(Some(path)) => {
+            *RELAUNCH.lock().unwrap() = Some(path);
             status(tr!("Restarting…").into());
             let _ = quit.send(UiCommand::Quit);
             return; // stay "installing"
@@ -272,12 +294,14 @@ async fn install(version: String, app: slint::Weak<AppWindow>, quit: UnboundedSe
     INSTALLING.store(false, Ordering::SeqCst);
 }
 
-/// Some(binary to relaunch) on success; None when the release page was opened instead.
+/// Some(path to relaunch) on success; None when the release page was opened instead.
 async fn install_for(version: &str, status: &(dyn Fn(String) + Sync)) -> Result<Option<PathBuf>> {
-    let kind = kind().await.context("this install is updated through Flatpak")?;
+    let kind = kind().await.context("this installation does not support in-app updates")?;
     let exe = std::env::current_exe()?;
     match kind {
         Kind::Deb => install_deb(version, status).await.map(Some),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Kind::Macos => macos::install(version, exe, status).await,
         Kind::Windows | Kind::Standalone => {
             let dir = exe.parent().context("no exe directory")?.to_owned();
             if !blocking(move || Ok(dir_writable(&dir))).await? {
@@ -476,6 +500,17 @@ mod tests {
         assert_eq!(pick(&json, "0.2.0", Kind::Windows).unwrap(), None);
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn waits_for_the_macos_release_asset_and_checksum() {
+        let json = r#"[
+            {"tag_name":"v1.0.3","assets":[{"name":"SHA256SUMS"},{"name":"fluxshare-1.0.3-windows-x64.exe"}]},
+            {"tag_name":"v1.0.2","assets":[{"name":"fluxshare-1.0.2-macos-arm64.tar.gz"}]},
+            {"tag_name":"v1.0.1","assets":[{"name":"SHA256SUMS"},{"name":"fluxshare-1.0.1-macos-arm64.tar.gz"}]}
+        ]"#;
+        assert_eq!(pick(json, "1.0.0", Kind::Macos).unwrap().as_deref(), Some("1.0.1"));
+    }
+
     #[test]
     fn sums() {
         let h = "a".repeat(64);
@@ -507,7 +542,7 @@ mod tests {
 
     /// Standalone replace end to end in a temp dir (network, downloads the v0.2.0 tar.gz):
     /// `cargo test -p fluxshare -- --ignored update::tests::standalone`.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore]
     async fn standalone() {
