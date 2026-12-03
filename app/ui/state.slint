@@ -87,6 +87,7 @@ export global UiState {
     in-out property <int> encoder: 3;              // 0 = VP8, 1 = H.264, 2 = GPU H.264, 3 = Auto (saved setting)
     in-out property <bool> gpu-encoder-available;  // show the GPU choice (Linux: NVIDIA only)
     out property <bool> windows: Platform.os == OperatingSystemType.windows; // GPU choice wording
+    out property <bool> macos: Platform.os == OperatingSystemType.macos;
     in-out property <bool> hw-decode;              // "Hardware video decoding" (saved setting)
     in-out property <bool> hw-decode-available;    // show that checkbox
     in-out property <bool> gpu-capture: true;      // "GPU screen capture" (saved setting, Linux)

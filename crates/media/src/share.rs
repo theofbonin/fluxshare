@@ -71,7 +71,7 @@ pub enum Encoder {
     H264,
     /// H.264 on the GPU (see [`gpu_encoder_available`]): NVIDIA NVENC on Linux (the CUDA context
     /// exists only while such a share runs), a hardware Media Foundation encoder (NVIDIA, AMD,
-    /// Intel) on Windows, falling back to OpenH264 if it fails.
+    /// Intel) on Windows, or VideoToolbox on macOS.
     Gpu,
     /// The most stable choice for this system and size: the GPU encoder above 720p when
     /// available, else VP8 (see [`Encoder::resolve`]).
@@ -84,6 +84,7 @@ impl Encoder {
             Encoder::Vp8 => "VP8 (software)",
             Encoder::H264 => "H.264 (software)",
             Encoder::Gpu if cfg!(windows) => "H.264 (GPU)",
+            Encoder::Gpu if cfg!(target_os = "macos") => "H.264 (VideoToolbox)",
             Encoder::Gpu => "H.264 (NVIDIA)",
             Encoder::Auto => "Auto",
         }
@@ -115,7 +116,7 @@ impl Encoder {
     /// "NVIDIA H264 Encoder", "FluxShare Media Foundation (...)", possibly wrapped as
     /// "SimulcastEncoderAdapter (...)").
     fn from_implementation(name: &str) -> Option<Self> {
-        if name.contains("NVIDIA") || name.contains("Media Foundation") {
+        if name.contains("NVIDIA") || name.contains("Media Foundation") || name.contains("VideoToolbox") {
             Some(Encoder::Gpu)
         } else if name.contains("OpenH264") {
             Some(Encoder::H264)
@@ -138,11 +139,11 @@ pub fn gpu_encoder_available() -> bool {
         let compiled = unsafe { gpu::fluxshare_nvenc_compiled() };
         compiled && std::path::Path::new("/proc/driver/nvidia/version").exists()
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         true
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     false
 }
 
@@ -321,7 +322,7 @@ pub(crate) async fn publish(
     #[cfg(any(target_os = "linux", windows))]
     let gpu_ok = gpu_guard.is_some();
     #[cfg(not(any(target_os = "linux", windows)))]
-    let gpu_ok = false;
+    let gpu_ok = cfg!(target_os = "macos");
     if encoder == Encoder::Gpu && !gpu_ok {
         tracing::warn!("GPU encoder unavailable; sharing in VP8");
         encoder = Encoder::Vp8;
@@ -331,6 +332,7 @@ pub(crate) async fn publish(
         Encoder::H264 => (VideoCodec::H264, VideoEncoderBackend::Software),
         // Windows: the Media Foundation encoder is registered as the generic hardware backend.
         Encoder::Gpu if cfg!(windows) => (VideoCodec::H264, VideoEncoderBackend::Hardware),
+        Encoder::Gpu if cfg!(target_os = "macos") => (VideoCodec::H264, VideoEncoderBackend::VideoToolbox),
         Encoder::Gpu => (VideoCodec::H264, VideoEncoderBackend::Nvenc),
     };
     let max_bitrate =

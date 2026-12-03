@@ -27,7 +27,8 @@ fn main() -> anyhow::Result<()> {
     let language = real::language_setting();
     i18n::apply(language); // after the window exists (slint), before any text is shown
     app.global::<ui::UiState>().set_language(language);
-    app.global::<ui::UiState>().set_can_pick_share_audio(mock || !cfg!(target_os = "macos"));
+    #[cfg(target_os = "macos")]
+    app.global::<ui::UiState>().set_can_pick_share_audio(mock || capture::audio_available());
     app.global::<ui::UiState>().set_guide_open(!real::guide_seen());
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     ui::install(&app, tx.clone());

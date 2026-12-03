@@ -22,7 +22,10 @@ pub use windows::{
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{Capture, Source, list_sources, pick};
+pub use macos::{
+    AudioCapture, Capture, Source, audio_available, capture_apps_audio, list_audio_apps,
+    list_sources, pick,
+};
 
 /// While a capture is idle (`Capture::set_idle`), at most one frame per this interval is
 /// processed and delivered.
