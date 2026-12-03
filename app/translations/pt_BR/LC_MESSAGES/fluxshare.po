@@ -126,9 +126,6 @@ msgstr "Dica: arraste um servidor para cima ou para baixo para mudar a ordem."
 msgid "Close"
 msgstr "Fechar"
 
-msgid "Open Fluxer in browser"
-msgstr "Abrir o Fluxer no navegador"
-
 msgid "Settings"
 msgstr "Configurações"
 
@@ -327,17 +324,17 @@ msgstr "Aguardando a conexão de voz."
 msgid "How it works"
 msgstr "Como funciona"
 
-msgid "FluxShare is a lightweight app for screen sharing on Fluxer. Everything else, like managing your community, is done in the official Fluxer app or website."
-msgstr "O FluxShare é um app leve para compartilhar tela no Fluxer. Todo o resto, como gerenciar sua comunidade, é feito no app oficial ou no site do Fluxer."
+msgid "FluxShare is a lightweight app for screen sharing on Fluxer. Everything else, like your account and server settings, is done in the official Fluxer app or website."
+msgstr "O FluxShare é um app leve para compartilhar a tela no Fluxer. Todo o resto, como sua conta e as configurações dos servidores, é feito no app oficial do Fluxer ou no site."
+
+msgid "2. Log in here with the same account."
+msgstr "2. Entre aqui com a mesma conta."
+
+msgid "3. Click + on the left to create a server or join one with an invite link. Then pick a voice channel and share."
+msgstr "3. Clique em + à esquerda para criar um servidor ou entrar em um com um link de convite. Depois escolha um canal de voz e compartilhe."
 
 msgid "1. Create a Fluxer account in your browser and log in there."
 msgstr "1. Crie uma conta Fluxer no navegador e entre nela."
-
-msgid "2. On Fluxer, click + to create a community or join one."
-msgstr "2. No Fluxer, clique em + para criar uma comunidade ou entrar em uma."
-
-msgid "3. Log in here. Your community will be waiting, ready to stream."
-msgstr "3. Entre aqui. Sua comunidade já vai aparecer, pronta para transmitir."
 
 msgid "Got it"
 msgstr "Entendi"

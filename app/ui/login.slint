@@ -61,7 +61,7 @@ export component LoginScreen inherits Rectangle {
                             horizontal-alignment: center;
                         }
                         Text {
-                            text: @tr("FluxShare is a lightweight app for screen sharing on Fluxer. Everything else, like managing your community, is done in the official Fluxer app or website.");
+                            text: @tr("FluxShare is a lightweight app for screen sharing on Fluxer. Everything else, like your account and server settings, is done in the official Fluxer app or website.");
                             color: Theme.muted;
                             wrap: word-wrap;
                         }
@@ -76,16 +76,12 @@ export component LoginScreen inherits Rectangle {
                             clicked => { UiState.create-account(); }
                         }
                         Text {
-                            text: @tr("2. On Fluxer, click + to create a community or join one.");
+                            text: @tr("2. Log in here with the same account.");
                             color: Theme.text;
                             wrap: word-wrap;
                         }
-                        Button {
-                            text: @tr("Open Fluxer in browser");
-                            clicked => { UiState.open-web-app(); }
-                        }
                         Text {
-                            text: @tr("3. Log in here. Your community will be waiting, ready to stream.");
+                            text: @tr("3. Click + on the left to create a server or join one with an invite link. Then pick a voice channel and share.");
                             color: Theme.text;
                             wrap: word-wrap;
                         }

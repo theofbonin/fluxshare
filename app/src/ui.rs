@@ -43,10 +43,6 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         s.set_login_busy(true);
         Some(UiCommand::BrowserLogin)
     });
-    on!(on_open_web_app, (), |_app, _s| {
-        open_url("https://fluxer.com/app");
-        None
-    });
     on!(on_create_account, (), |_app, _s| {
         open_url("https://fluxer.com/register");
         None
@@ -882,10 +878,11 @@ mod tests {
             click(32.0, 84.0);
             assert!(matches!(cmds.try_recv(), Ok(UiCommand::SelectGuild(id)) if id == "g1"));
         }
-        // "+" panel (target/ui-add-server.png).
+        // "+" panel (target/ui-add-server.png, ui-add-server-error.png).
         s.set_add_server_open(true);
-        s.set_add_server_error("Unknown invite (UNKNOWN_INVITE)".into());
         render(&format!("{target}/ui-add-server{sfx}.png"));
+        s.set_add_server_error("Unknown invite (UNKNOWN_INVITE)".into());
+        render(&format!("{target}/ui-add-server-error{sfx}.png"));
         s.set_add_server_open(false);
 
         // Joining another channel: ourselves listed there at once, greyed out (target/ui-joining.png).
