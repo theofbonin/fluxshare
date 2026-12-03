@@ -98,6 +98,7 @@ pub fn encoder_name(e: media::Encoder) -> &'static str {
         media::Encoder::Vp8 => "VP8",
         media::Encoder::H264 => "H.264",
         media::Encoder::Gpu if cfg!(windows) => "GPU H.264",
+        media::Encoder::Gpu if cfg!(target_os = "macos") => "VideoToolbox H.264",
         media::Encoder::Gpu => "NVIDIA H.264",
         media::Encoder::Auto => crate::i18n::tr!("Auto"),
     }
@@ -400,7 +401,13 @@ mod tests {
         assert_eq!(encoder_from_index(encoder_index(Encoder::Auto)), Encoder::Auto);
         assert_eq!(encoder_status(Encoder::Vp8, Encoder::Vp8), "VP8");
         assert_eq!(encoder_status(Encoder::Auto, Encoder::Vp8), "Auto → VP8");
-        let gpu = if cfg!(windows) { "GPU H.264 → VP8" } else { "NVIDIA H.264 → VP8" };
+        let gpu = if cfg!(windows) {
+            "GPU H.264 → VP8"
+        } else if cfg!(target_os = "macos") {
+            "VideoToolbox H.264 → VP8"
+        } else {
+            "NVIDIA H.264 → VP8"
+        };
         assert_eq!(encoder_status(Encoder::Gpu, Encoder::Vp8), gpu);
     }
 }

@@ -165,6 +165,15 @@ msgstr "Menor uso de CPU. Usa cerca de 100 MB a mais de memória durante a trans
 msgid "Choose share audio manually"
 msgstr "Escolher o áudio da transmissão manualmente"
 
+msgid "H.264 with VideoToolbox"
+msgstr "H.264 com VideoToolbox"
+
+msgid "Uses the Mac hardware encoder when sharing."
+msgstr "Usa o codificador de hardware do Mac ao compartilhar."
+
+msgid "VideoToolbox is selected automatically when watching compatible H.264 streams."
+msgstr "O VideoToolbox é selecionado automaticamente ao assistir a transmissões H.264 compatíveis."
+
 msgid "Hardware video decoding"
 msgstr "Decodificação de vídeo por hardware"
 

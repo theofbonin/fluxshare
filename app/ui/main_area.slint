@@ -467,8 +467,8 @@ component SettingsView inherits Card {
                 }
             }
             if UiState.gpu-encoder-available: ChoiceRow {
-                title: UiState.windows ? @tr("H.264 on the GPU") : @tr("H.264 on the NVIDIA GPU");
-                note: UiState.windows ? @tr("Lowest CPU use, best while gaming. Takes some extra memory while sharing.") : @tr("Lowest CPU use. Takes about 100 MB more memory while sharing.");
+                title: UiState.macos ? @tr("H.264 with VideoToolbox") : UiState.windows ? @tr("H.264 on the GPU") : @tr("H.264 on the NVIDIA GPU");
+                note: UiState.macos ? @tr("Uses the Mac hardware encoder when sharing.") : UiState.windows ? @tr("Lowest CPU use, best while gaming. Takes some extra memory while sharing.") : @tr("Lowest CPU use. Takes about 100 MB more memory while sharing.");
                 selected: UiState.encoder == 2;
                 clicked => {
                     UiState.encoder = 2;
@@ -492,6 +492,12 @@ component SettingsView inherits Card {
             }
             if UiState.hw-decode-available: Text {
                 text: @tr("Less CPU while watching, but about 100 MB more memory. Applies to the next stream you open.");
+                color: Theme.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            if UiState.macos: Text {
+                text: @tr("VideoToolbox is selected automatically when watching compatible H.264 streams.");
                 color: Theme.muted;
                 font-size: 11px;
                 wrap: word-wrap;

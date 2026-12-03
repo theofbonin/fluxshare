@@ -104,7 +104,9 @@ Extract the archive and open `FluxShare.app` in Finder. The archive also include
 `./fluxshare` shortcut for starting the app from Terminal.
 
 The macOS build is new and still being tested. It supports watching streams with audio and sharing a
-display or a single window; outgoing macOS shares are video only.
+display or a single window. On macOS 13 or later, enable **Choose share audio manually** in Settings
+to include audio from selected apps or all apps except FluxShare. H.264 encoding via VideoToolbox
+is available in Settings, and compatible incoming H.264 streams use VideoToolbox automatically.
 
 The app is not notarized. If macOS refuses to open it, run `xattr -dr com.apple.quarantine FluxShare.app`
 in the unpacked folder once. When you share for the first time, allow *Screen & System Audio

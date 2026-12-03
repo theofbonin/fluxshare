@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use crate::backend::{Backend, BackendEvent as Ev, ChannelInfo, GuildInfo, MemberInfo, UiCommand, UiSink};
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use crate::backend::{encoder_status, Bitrate, Quality, PREVIEW_MAX_FPS};
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use crate::backend::{AudioAppInfo, AudioChoice};
 use crate::i18n::tr;
 
@@ -81,7 +81,7 @@ impl Voice {
 enum AudioSrc {
     None,
     /// Every app except FluxShare.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     AllApps,
     /// Every app except FluxShare and these processes (chat apps, for full-screen shares).
     #[cfg(target_os = "linux")]
@@ -94,14 +94,14 @@ enum AudioSrc {
         #[cfg_attr(windows, allow(dead_code))] // Windows captures by process tree instead
         others: Vec<u32>,
     },
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     SelectedApps { name: String, pids: Vec<u32> },
     /// Exactly these processes (the shared window's app before it plays anything).
     #[cfg(target_os = "linux")]
     Pids { name: String, pids: Vec<u32> },
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl AudioSrc {
     fn selected_apps(apps: &[capture::AudioApp], rows: &[u32]) -> Self {
         let mut names: Vec<&str> = apps.iter().filter(|a| rows.contains(&a.pid))
@@ -111,11 +111,13 @@ impl AudioSrc {
         if names.is_empty() {
             return Self::None;
         }
-        let pids = apps.iter().filter(|a| names.contains(&a.name.as_str()))
-            .map(|a| a.pid).collect();
+        let pids = apps.iter().filter(|a| {
+            if cfg!(target_os = "macos") { rows.contains(&a.pid) } else { names.contains(&a.name.as_str()) }
+        }).map(|a| a.pid).collect();
         Self::SelectedApps { name: names.join(", "), pids }
     }
 
+    #[cfg(any(target_os = "linux", windows))]
     fn app(apps: &[capture::AudioApp], name: &str) -> Self {
         let (mine, others): (Vec<_>, Vec<_>) = apps.iter().partition(|a| a.name == name);
         Self::App {
@@ -198,9 +200,9 @@ struct State {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pending_window: Option<capture::Capture>,
     /// Apps offered in the audio picker (one row per name, these are all their processes).
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     audio_apps: Vec<capture::AudioApp>,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     manual_window_audio: bool,
     /// Sources offered in our picker (kind, list), kept until the pick finishes.
     #[cfg(any(windows, target_os = "macos"))]
@@ -258,9 +260,9 @@ impl Backend for RealBackend {
             picking: None,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             pending_window: None,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             audio_apps: Vec::new(),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             manual_window_audio: manual_window_audio(),
             #[cfg(any(windows, target_os = "macos"))]
             sources: None,
@@ -412,7 +414,7 @@ impl State {
             UiCommand::ShareScreen => self.pick(capture::SourceKind::Screen),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             UiCommand::ShareWindow => self.pick(capture::SourceKind::Window),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             UiCommand::ShareWindowAudio(choice) => {
                 if let Some(cap) = self.pending_window.take() {
                     let src = match choice {
@@ -425,8 +427,6 @@ impl State {
             }
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             UiCommand::CancelShareWindow => self.pending_window = None,
-            #[cfg(target_os = "macos")]
-            UiCommand::ShareWindowAudio(_) | UiCommand::SetManualWindowAudio(_) => {}
             #[cfg(any(windows, target_os = "macos"))]
             UiCommand::PickSource(id) => {
                 self.stop_source_previews();
@@ -513,7 +513,7 @@ impl State {
                     p.size.send_replace((width, height));
                 }
             }
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             UiCommand::SetManualWindowAudio(on) => {
                 self.manual_window_audio = on;
                 save_manual_window_audio(on);
@@ -992,8 +992,11 @@ impl State {
                 };
                 #[cfg(target_os = "macos")]
                 {
-                    let _ = kind;
-                    self.start_share(cap, AudioSrc::None).await;
+                    if self.manual_window_audio && capture::audio_available() {
+                        self.offer_audio_picker(cap, kind).await;
+                    } else {
+                        self.start_share(cap, AudioSrc::None).await;
+                    }
                 }
                 #[cfg(any(target_os = "linux", windows))]
                 match kind {
@@ -1184,10 +1187,10 @@ impl State {
     }
 
     /// Shows the audio picker for a share that is ready to start (`cap` waits meanwhile).
-    #[cfg_attr(windows, allow(unused_variables))]
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     async fn offer_audio_picker(&mut self, cap: capture::Capture, kind: capture::SourceKind) {
-        #[cfg_attr(windows, allow(unused_mut))]
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut apps = audio_apps(capture::list_audio_apps).await;
         // Rows say what each app plays; the shared window's app comes first,
         // titled with the window title.
@@ -1205,14 +1208,26 @@ impl State {
         }
         self.pending_window = Some(cap);
         self.audio_apps = apps;
-        let mut rows: Vec<AudioAppInfo> = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
-        for a in &self.audio_apps {
-            if !seen.contains(&a.name.as_str()) {
-                seen.push(&a.name);
-                rows.push(AudioAppInfo { pid: a.pid, name: audio_row_label(&self.audio_apps, &a.name) });
+        #[cfg(any(target_os = "linux", windows))]
+        let rows = {
+            let mut rows = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for a in &self.audio_apps {
+                if seen.insert(a.name.as_str()) {
+                    rows.push(AudioAppInfo { pid: a.pid, name: audio_row_label(&self.audio_apps, &a.name) });
+                }
             }
-        }
+            rows
+        };
+        #[cfg(target_os = "macos")]
+        let rows = self.audio_apps.iter().map(|app| {
+            let name = if self.audio_apps.iter().filter(|other| other.name == app.name).count() > 1 {
+                format!("{} ({})", app.name, app.pid)
+            } else {
+                app.name.clone()
+            };
+            AudioAppInfo { pid: app.pid, name }
+        }).collect();
         self.ui.send(Ev::AudioApps(rows));
     }
 
@@ -1257,7 +1272,22 @@ impl State {
             }
         };
         #[cfg(any(target_os = "linux", windows))]
-        let audio = match start_audio(&audio_src, handle.clone()) {
+        let audio_result = start_audio(&audio_src, handle.clone());
+        #[cfg(target_os = "macos")]
+        let audio_result = match &audio_src {
+            AudioSrc::None => None,
+            AudioSrc::AllApps | AudioSrc::SelectedApps { .. } => {
+                let pids = match &audio_src {
+                    AudioSrc::SelectedApps { pids, .. } => Some(pids.clone()),
+                    _ => None,
+                };
+                let share = handle.clone();
+                Some(tokio::task::spawn_blocking(move || {
+                    capture::capture_apps_audio(pids.as_deref(), move |pcm| share.push_audio(pcm))
+                }).await.map_err(anyhow::Error::from).and_then(|result| result))
+            }
+        };
+        let audio = match audio_result {
             Some(Ok(a)) => Some(a),
             Some(Err(e)) => {
                 self.ui.send(Ev::Error(tr!("App audio capture failed: {}", format!("{e:#}"))));
@@ -1265,20 +1295,17 @@ impl State {
             }
             None => None,
         };
-        #[cfg(any(target_os = "linux", windows))]
         let has_audio = audio.is_some();
         if let Some(gw) = &self.gw {
             gw.set_streaming(true);
         }
 
         let status = format!("{width}×{height} · {fps} fps");
-        #[cfg(any(target_os = "linux", windows))]
         let mut status = status;
-        #[cfg(any(target_os = "linux", windows))]
         match (has_audio, &audio_src) {
-            (true, AudioSrc::App { name, .. } | AudioSrc::SelectedApps { name, .. }) => {
-                status += &format!(" · {}", tr!("Audio: {}", name));
-            }
+            #[cfg(any(target_os = "linux", windows))]
+            (true, AudioSrc::App { name, .. }) => status += &format!(" · {}", tr!("Audio: {}", name)),
+            (true, AudioSrc::SelectedApps { name, .. }) => status += &format!(" · {}", tr!("Audio: {}", name)),
             #[cfg(target_os = "linux")]
             (true, AudioSrc::Pids { name, .. }) => status += &format!(" · {}", tr!("Audio: {}", name)),
             (true, _) => status += &format!(" · {}", tr!("Audio: all apps")),
@@ -1323,7 +1350,6 @@ impl State {
             }
             // Stopping joins the capture threads: keep it off the async runtime.
             tokio::task::spawn_blocking(move || {
-                #[cfg(any(target_os = "linux", windows))]
                 drop(audio);
                 drop(cap);
             });
@@ -1540,7 +1566,7 @@ fn viewers(members: &[fluxer_api::VoiceMember], m: &fluxer_api::VoiceMember) -> 
 }
 
 /// Audio apps from `list`, without FluxShare itself.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 async fn audio_apps(list: fn() -> anyhow::Result<Vec<capture::AudioApp>>) -> Vec<capture::AudioApp> {
     let me = std::process::id();
     match tokio::task::spawn_blocking(list).await {
@@ -1779,7 +1805,7 @@ pub fn manual_window_audio() -> bool {
     setting(MANUAL_WINDOW_AUDIO)
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn save_manual_window_audio(on: bool) {
     save_setting(MANUAL_WINDOW_AUDIO, on);
 }
