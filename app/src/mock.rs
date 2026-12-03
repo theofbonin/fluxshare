@@ -29,8 +29,8 @@ struct Channel {
 }
 
 struct Guild {
-    id: &'static str,
-    name: &'static str,
+    id: String,
+    name: String,
     channels: Vec<Channel>,
 }
 
@@ -41,8 +41,8 @@ fn member(id: &str, name: &str, live: bool) -> MemberInfo {
 fn world() -> Vec<Guild> {
     vec![
         Guild {
-            id: "g1",
-            name: "Rust Gamers",
+            id: "g1".into(),
+            name: "Rust Gamers".into(),
             channels: vec![
                 Channel {
                     id: "c1",
@@ -54,14 +54,14 @@ fn world() -> Vec<Guild> {
             ],
         },
         Guild {
-            id: "g2",
-            name: "Fluxer HQ",
+            id: "g2".into(),
+            name: "Fluxer HQ".into(),
             channels: vec![
                 Channel { id: "c4", name: "Lounge", members: vec![member("u4", "Dave", false), member("u5", "Erin", true)] },
                 Channel { id: "c5", name: "Meetings", members: vec![] },
             ],
         },
-        Guild { id: "g3", name: "Movie Night", channels: vec![Channel { id: "c6", name: "Theater", members: vec![] }] },
+        Guild { id: "g3".into(), name: "Movie Night".into(), channels: vec![Channel { id: "c6", name: "Theater", members: vec![] }] },
     ]
 }
 
@@ -175,6 +175,18 @@ impl State {
             UiCommand::SelectGuild(id) => {
                 self.selected = id;
                 self.send_channels();
+            }
+            UiCommand::CreateGuild(name) => self.add_guild(name.trim()),
+            UiCommand::JoinGuild(link) => match fluxer_api::invite_code(&link) {
+                Some(code) => self.add_guild(&tr!("Server {}", code)),
+                None => self.ui.send(Ev::GuildAddFailed(tr!("That doesn't look like an invite link.").into())),
+            },
+            UiCommand::MoveGuild { id, before } => {
+                let Some(from) = self.guilds.iter().position(|g| g.id == id) else { return };
+                let g = self.guilds.remove(from);
+                let to = before.and_then(|b| self.guilds.iter().position(|g| g.id == b)).unwrap_or(self.guilds.len());
+                self.guilds.insert(to, g);
+                self.send_guilds();
             }
             UiCommand::Join { guild_id, channel_id } => {
                 let Some(channel_name) = self.guilds.iter().find(|g| g.id == guild_id)
@@ -341,6 +353,22 @@ impl State {
         }
     }
 
+    /// New server at the top of the list (like Fluxer), then selected.
+    fn add_guild(&mut self, name: &str) {
+        let id = format!("new{}", self.guilds.len());
+        let channels = vec![Channel { id: "general", name: "General", members: vec![] }];
+        self.guilds.insert(0, Guild { id: id.clone(), name: name.into(), channels });
+        self.send_guilds();
+        self.ui.send(Ev::GuildAdded);
+        self.selected = id;
+        self.send_channels();
+    }
+
+    fn send_guilds(&self) {
+        let guilds = self.guilds.iter().map(|g| GuildInfo { id: g.id.clone(), name: g.name.clone() }).collect();
+        self.ui.send(Ev::Guilds(guilds));
+    }
+
     fn login(&mut self) {
         logged_in(&self.ui, &self.user);
         self.selected = "g1".into();
@@ -443,14 +471,14 @@ impl State {
                 ChannelInfo { id: c.id.into(), name: c.name.into(), members }
             })
             .collect();
-        self.ui.send(Ev::Channels { guild_id: g.id.into(), channels });
+        self.ui.send(Ev::Channels { guild_id: g.id.clone(), channels });
     }
 }
 
 fn logged_in(ui: &UiSink, user: &str) {
     ui.send(Ev::LoggedIn { user_name: user.into() });
     ui.send(Ev::Guilds(
-        world().into_iter().map(|g| GuildInfo { id: g.id.into(), name: g.name.into() }).collect(),
+        world().into_iter().map(|g| GuildInfo { id: g.id, name: g.name }).collect(),
     ));
 }
 

@@ -71,6 +71,32 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         Some(UiCommand::Mfa { code: code.trim().to_string() })
     });
     on!(on_select_guild, (id), |app, s| Some(UiCommand::SelectGuild(id.to_string())));
+    on!(on_create_server, (name), |app, s| {
+        (!name.trim().is_empty()).then(|| {
+            s.set_add_server_error(SharedString::new());
+            s.set_add_server_busy(true);
+            UiCommand::CreateGuild(name.to_string())
+        })
+    });
+    on!(on_join_server, (link), |app, s| {
+        (!link.trim().is_empty()).then(|| {
+            s.set_add_server_error(SharedString::new());
+            s.set_add_server_busy(true);
+            UiCommand::JoinGuild(link.to_string())
+        })
+    });
+    on!(on_move_guild, (id, to), |app, s| {
+        let guilds = s.get_guilds();
+        let from = guilds.iter().position(|g| g.id == id);
+        // Dropping right before or after itself changes nothing.
+        match (from, usize::try_from(to)) {
+            (Some(from), Ok(to)) if to != from && to != from + 1 => Some(UiCommand::MoveGuild {
+                id: id.to_string(),
+                before: guilds.row_data(to).map(|g| g.id.to_string()),
+            }),
+            _ => None,
+        }
+    });
     on!(on_join_channel, (id), |app, s| {
         if !s.get_joining().is_empty() {
             return;
@@ -264,6 +290,9 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_selected_guild(SharedString::new());
             s.set_selected_guild_name(SharedString::new());
             s.set_guilds(ModelRc::default());
+            s.set_add_server_open(false);
+            s.set_add_server_busy(false);
+            s.set_add_server_error(SharedString::new());
             s.set_channels(ModelRc::default());
             s.set_error_text(SharedString::new());
         }
@@ -274,6 +303,15 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
                 .collect();
             s.set_guilds(ModelRc::new(VecModel::from(items)));
             refresh_guild_name(&s);
+        }
+        BackendEvent::GuildAdded => {
+            s.set_add_server_busy(false);
+            s.set_add_server_error(SharedString::new());
+            s.set_add_server_open(false);
+        }
+        BackendEvent::GuildAddFailed(e) => {
+            s.set_add_server_busy(false);
+            s.set_add_server_error(e.into());
         }
         BackendEvent::Channels { guild_id, channels } => {
             set_viewers(&s, &channels);
@@ -824,6 +862,31 @@ mod tests {
         assert_eq!(s.get_streams().row_count(), 2);
         assert_eq!(s.get_focused(), -1);
         assert!(s.get_streams().iter().all(|t| t.id != "u6"));
+
+        // Dragging the first server one slot down moves it before the third
+        // (target/ui-drag.png mid-drag); a plain click still selects.
+        {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let at = |y: f32| slint::LogicalPosition::new(32.0, y);
+            while cmds.try_recv().is_ok() {}
+            window.dispatch_event(WindowEvent::PointerMoved { position: at(32.0) });
+            window.dispatch_event(WindowEvent::PointerPressed { position: at(32.0), button: PointerEventButton::Left });
+            for y in [50.0, 80.0, 94.0] {
+                window.dispatch_event(WindowEvent::PointerMoved { position: at(y) });
+            }
+            render(&format!("{target}/ui-drag{sfx}.png"));
+            window.dispatch_event(WindowEvent::PointerReleased { position: at(94.0), button: PointerEventButton::Left });
+            let cmd = cmds.try_recv();
+            assert!(matches!(&cmd, Ok(UiCommand::MoveGuild { id, before: Some(b) }) if id == "g0" && b == "g2"), "{cmd:?}");
+            assert!(cmds.try_recv().is_err(), "a drag is not a click");
+            click(32.0, 84.0);
+            assert!(matches!(cmds.try_recv(), Ok(UiCommand::SelectGuild(id)) if id == "g1"));
+        }
+        // "+" panel (target/ui-add-server.png).
+        s.set_add_server_open(true);
+        s.set_add_server_error("Unknown invite (UNKNOWN_INVITE)".into());
+        render(&format!("{target}/ui-add-server{sfx}.png"));
+        s.set_add_server_open(false);
 
         // Joining another channel: ourselves listed there at once, greyed out (target/ui-joining.png).
         while cmds.try_recv().is_ok() {}

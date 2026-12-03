@@ -122,6 +122,12 @@ pub enum UiCommand {
     Mfa { code: String },
     SelectGuild(String),
     Join { guild_id: String, channel_id: String },
+    /// Create a server with this name.
+    CreateGuild(String),
+    /// Join a server by invite code or link.
+    JoinGuild(String),
+    /// Move a server in the list, before server `before` (`None`: to the end).
+    MoveGuild { id: String, before: Option<String> },
     Leave,
     ShareScreen,
     /// Backend picks the window (portal), then answers with [`BackendEvent::AudioApps`].
@@ -219,7 +225,11 @@ pub enum BackendEvent {
     LoginError(String),
     LoggedIn { user_name: String },
     LoggedOut,
+    /// In the user's order.
     Guilds(Vec<GuildInfo>),
+    /// A server was created or joined; it is selected once it arrives.
+    GuildAdded,
+    GuildAddFailed(String),
     /// Full voice-channel list (with members) of a guild; the UI shows that guild.
     Channels { guild_id: String, channels: Vec<ChannelInfo> },
     Joined { channel_id: String, channel_name: String },

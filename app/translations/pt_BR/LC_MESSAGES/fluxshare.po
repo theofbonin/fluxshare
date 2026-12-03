@@ -102,8 +102,26 @@ msgstr "Sem áudio"
 msgid "Create or join a server"
 msgstr "Criar ou entrar em um servidor"
 
-msgid "FluxShare can't create or join servers. Do that in the official Fluxer app or on the website, and the server will show up here automatically."
-msgstr "O FluxShare não cria nem entra em servidores. Faça isso no app oficial do Fluxer ou no site, e o servidor vai aparecer aqui automaticamente."
+msgid "Create a server"
+msgstr "Criar um servidor"
+
+msgid "Server name"
+msgstr "Nome do servidor"
+
+msgid "Create"
+msgstr "Criar"
+
+msgid "Join a server"
+msgstr "Entrar em um servidor"
+
+msgid "Invite link or code"
+msgstr "Link ou código de convite"
+
+msgid "Join"
+msgstr "Entrar"
+
+msgid "Tip: drag a server up or down to move it."
+msgstr "Dica: arraste um servidor para cima ou para baixo para mudar a ordem."
 
 msgid "Close"
 msgstr "Fechar"

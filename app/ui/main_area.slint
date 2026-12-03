@@ -186,26 +186,61 @@ component AddServerView inherits Card {
         padding: 16px;
         spacing: 10px;
         Text {
-            text: @tr("Create or join a server");
+            text: @tr("Create a server");
             color: Theme.text;
             font-size: 16px;
             font-weight: 600;
         }
+        HorizontalLayout {
+            spacing: 6px;
+            name := LineEdit {
+                placeholder-text: @tr("Server name");
+                enabled: !UiState.add-server-busy;
+                accepted => { UiState.create-server(name.text); }
+            }
+            Button {
+                text: @tr("Create");
+                primary: true;
+                enabled: !UiState.add-server-busy && name.text != "";
+                clicked => { UiState.create-server(name.text); }
+            }
+        }
         Text {
-            text: @tr("FluxShare can't create or join servers. Do that in the official Fluxer app or on the website, and the server will show up here automatically.");
-            color: Theme.muted;
-            wrap: word-wrap;
+            text: @tr("Join a server");
+            color: Theme.text;
+            font-size: 16px;
+            font-weight: 600;
         }
         HorizontalLayout {
             spacing: 6px;
+            invite := LineEdit {
+                placeholder-text: @tr("Invite link or code");
+                enabled: !UiState.add-server-busy;
+                accepted => { UiState.join-server(invite.text); }
+            }
+            Button {
+                text: @tr("Join");
+                primary: true;
+                enabled: !UiState.add-server-busy && invite.text != "";
+                clicked => { UiState.join-server(invite.text); }
+            }
+        }
+        if UiState.add-server-error != "": Text {
+            text: UiState.add-server-error;
+            color: Theme.error;
+            wrap: word-wrap;
+        }
+        Text {
+            text: @tr("Tip: drag a server up or down to move it.");
+            color: Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
             Button {
                 text: @tr("Close");
                 clicked => { UiState.add-server-open = false; }
-            }
-            Button {
-                text: @tr("Open Fluxer in browser");
-                primary: true;
-                clicked => { UiState.open-web-app(); }
             }
         }
     }

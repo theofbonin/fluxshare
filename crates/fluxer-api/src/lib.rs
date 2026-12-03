@@ -6,6 +6,7 @@ mod auth;
 mod discovery;
 mod gateway;
 mod http;
+mod rest;
 mod token;
 
 pub use auth::{
@@ -18,6 +19,7 @@ pub use gateway::{
     VoiceServer,
 };
 pub use http::ApiError;
+pub use rest::{accept_invite, create_guild, invite_code, save_guild_folders};
 pub use token::{clear_token, load_token, save_token};
 
 /// Shown in the account's session list as "Fluxer Lite" (spec §2.1).

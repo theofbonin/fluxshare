@@ -77,6 +77,10 @@ fn pt(en: &str) -> Option<&'static str> {
             "Novo local: abra o link que enviamos por e-mail para aprovar este login. Aguardando…"
         }
         "Login expired, start again." => "O login expirou, comece de novo.",
+        // servers (real.rs, mock.rs)
+        "That doesn't look like an invite link." => "Isso não parece um link de convite.",
+        "Could not save the server order: {}" => "Não foi possível salvar a ordem dos servidores: {}",
+        "Server {}" => "Servidor {}",
         "Disconnected: {}" => "Desconectado: {}",
         "Invalid code." => "Código inválido.",
         "Invalid email or password." => "E-mail ou senha inválidos.",

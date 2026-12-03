@@ -1,6 +1,6 @@
 use std::fmt;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
@@ -46,8 +46,22 @@ pub(crate) async fn request(
     body: &Value,
     captcha: Option<&str>,
 ) -> Result<(StatusCode, Value)> {
+    send(inst, None, method, path, body, captcha).await
+}
+
+async fn send(
+    inst: &Instance,
+    token: Option<&str>,
+    method: Method,
+    path: &str,
+    body: &Value,
+    captcha: Option<&str>,
+) -> Result<(StatusCode, Value)> {
     let url = format!("{}/v1{}", inst.api.as_str().trim_end_matches('/'), path);
     let mut req = inst.http.request(method, url).json(body);
+    if let Some(t) = token {
+        req = req.header("Authorization", t);
+    }
     if let Some(c) = captcha {
         req = req.header("X-Captcha-Token", c);
     }
@@ -65,4 +79,23 @@ pub(crate) async fn request_ok(inst: &Instance, method: Method, path: &str, body
         return Err(ApiError::from_body(status, &body).into());
     }
     Ok(body)
+}
+
+/// Signed-in request (`Authorization: token`); non-2xx becomes an [`ApiError`]. Solves the
+/// ALTCHA proof-of-work when the server asks for it.
+pub(crate) async fn request_auth(inst: &Instance, token: &str, method: Method, path: &str, body: &Value) -> Result<Value> {
+    let mut captcha: Option<String> = None;
+    for _ in 0..3 {
+        let (status, resp) = send(inst, Some(token), method.clone(), path, body, captcha.as_deref()).await?;
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let code = resp.get("code").and_then(Value::as_str).unwrap_or_default();
+        if !matches!(code, "CAPTCHA_REQUIRED" | "INVALID_CAPTCHA") || resp.get("altcha_challenge").is_none() {
+            return Err(ApiError::from_body(status, &resp).into());
+        }
+        let challenge = resp["altcha_challenge"].clone();
+        captcha = Some(tokio::task::spawn_blocking(move || crate::altcha::solve(&challenge)).await??);
+    }
+    bail!("captcha was rejected repeatedly")
 }

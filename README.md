@@ -25,8 +25,8 @@ Language: English or Brazilian Portuguese, following the system language; change
 ## Getting started
 
 FluxShare is a lightweight app made for one thing: sharing your screen (and watching streams) on
-[Fluxer](https://fluxer.com). Everything else, like creating an account, creating or joining a
-community, or changing its settings, is done in the official Fluxer app or website.
+[Fluxer](https://fluxer.com). Everything else, like creating an account or changing a community's
+settings, is done in the official Fluxer app or website.
 
 **1. Create a Fluxer account in your browser.** Go to [fluxer.com/register](https://fluxer.com/register)
 (or click *Create account* in FluxShare), choose *Register an account*, fill in the form and log in.
@@ -34,8 +34,9 @@ community, or changing its settings, is done in the official Fluxer app or websi
 ![Fluxer start page](docs/tutorial/2-fluxer-welcome.png)
 ![Fluxer sign-up form](docs/tutorial/3-fluxer-register.png)
 
-**2. Create or join a community.** In Fluxer, click the **+** on the left, then choose
-*Create community* to make your own or *Join community* to enter one you were invited to.
+**2. Create or join a community.** In FluxShare (after step 3), click the **+** below your servers:
+type a name to create one, or paste an invite link to join. Drag a server up or down to reorder the
+list. Or do it in Fluxer: click the **+** on the left, then choose *Create community* or *Join community*.
 
 ![The + button in Fluxer](docs/tutorial/4-fluxer-plus.png)
 ![Create or join a community](docs/tutorial/5-fluxer-add-community.png)
@@ -64,7 +65,7 @@ Download from [Releases](https://github.com/theofbonin/fluxshare/releases):
 | Other Linux | `fluxshare-*-linux-x64.tar.gz` | Unpack, run `./fluxshare` (needs glibc ≥ 2.39, PipeWire) |
 | macOS (preview, Apple Silicon) | `fluxshare-*-macos-arm64.tar.gz` | Unpack and open `FluxShare.app` (see [macOS](#macos-preview)) |
 
-Releases are marked as pre-releases while FluxShare is young. Each release has a `SHA256SUMS` file to check downloads.
+Each release has a `SHA256SUMS` file to check downloads.
 
 ### Updates
 

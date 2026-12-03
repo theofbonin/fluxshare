@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 
 use super::Event;
 
@@ -10,6 +11,7 @@ use super::Event;
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub user: Option<User>,
+    /// In the user's server-list order (the official app's: `user_settings.guild_folders`).
     pub guilds: Vec<Guild>,
     /// Our own voice connection (pending until `connection_id` is known).
     pub voice: Option<OwnVoice>,
@@ -88,6 +90,15 @@ struct RawReady {
     guilds: Vec<RawGuild>,
     #[serde(default, deserialize_with = "nd")]
     users: Vec<RawUser>,
+    user_settings: Option<RawSettings>,
+}
+
+/// READY `user_settings` / USER_SETTINGS_UPDATE: only the server-list order.
+#[derive(Deserialize)]
+struct RawSettings {
+    /// `{id, name, color, flags, icon, guild_ids}`; id -1 = guilds outside folders. Kept as JSON
+    /// so a reorder can send folders back unchanged.
+    guild_folders: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +202,14 @@ pub(crate) struct Model {
     names: HashMap<String, String>,
     /// (guild id, user id) -> nickname
     nicks: HashMap<(String, String), String>,
+    guild_folders: Vec<Value>,
+}
+
+/// Folder id of guilds that are not in a folder.
+const UNCATEGORIZED: i64 = -1;
+
+fn folder_guild_ids(f: &Value) -> impl Iterator<Item = &str> {
+    f.get("guild_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
 }
 
 impl Model {
@@ -241,6 +260,14 @@ impl Model {
                     None => vec![],
                 }
             }),
+            "USER_SETTINGS_UPDATE" => serde_json::from_str(d).map(|u: RawSettings| match u.guild_folders {
+                Some(f) => {
+                    self.guild_folders = f;
+                    self.sort_guilds();
+                    vec![Event::GuildsChanged]
+                }
+                None => vec![],
+            }),
             "VOICE_STATE_UPDATE" => serde_json::from_str(d).map(|vs| self.voice_state(None, vs)),
             "PASSIVE_UPDATES" => serde_json::from_str(d).map(|p: RawPassive| {
                 let gid = p.guild_id;
@@ -273,10 +300,93 @@ impl Model {
             username: r.user.username.clone().unwrap_or_default(),
             display_name: self.names.get(&r.user.id).cloned().unwrap_or_default(),
         });
+        self.guild_folders = r.user_settings.and_then(|s| s.guild_folders).unwrap_or_default();
         for g in r.guilds {
             self.upsert_guild(g);
         }
+        self.sort_guilds();
         vec![Event::Ready]
+    }
+
+    /// Guild ids in folder order (each once), with their folder index (`None` = not in a folder).
+    /// Guilds missing from the folders come first, like in the official app.
+    fn guild_order(&self) -> Vec<(String, Option<usize>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut placed = vec![];
+        for (fi, f) in self.guild_folders.iter().enumerate() {
+            let folder = (f.get("id").and_then(Value::as_i64) != Some(UNCATEGORIZED)).then_some(fi);
+            for id in folder_guild_ids(f) {
+                if seen.insert(id) {
+                    placed.push((id.to_owned(), folder));
+                }
+            }
+        }
+        // `snap.guilds` is sorted: the unplaced ones are already first, in display order.
+        let unplaced = self.snap.guilds.iter().filter(|g| !seen.contains(g.id.as_str())).map(|g| (g.id.clone(), None));
+        unplaced.collect::<Vec<_>>().into_iter().chain(placed).collect()
+    }
+
+    /// Sorts `snap.guilds` like the official app's server list.
+    fn sort_guilds(&mut self) {
+        let mut pos = HashMap::new();
+        for id in self.guild_folders.iter().flat_map(folder_guild_ids) {
+            let n = pos.len();
+            pos.entry(id).or_insert(n);
+        }
+        self.snap.guilds.sort_by(|a, b| match (pos.get(a.id.as_str()), pos.get(b.id.as_str())) {
+            // The official app lists these newest-first by reversed name order.
+            (None, None) => b.name.cmp(&a.name),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.cmp(y),
+        });
+    }
+
+    /// Moves guild `id` before guild `before` (`None`: to the end) and returns the new
+    /// `guild_folders` to save, or `None` if nothing changed. A guild stays in its folder while
+    /// next to it, joins a folder when dropped between two of its guilds, else leaves folders.
+    pub fn move_guild(&mut self, id: &str, before: Option<&str>) -> Option<Value> {
+        let mut items = self.guild_order();
+        let from = items.iter().position(|(g, _)| g == id)?;
+        let (g, own) = items.remove(from);
+        let to = match before {
+            Some(b) => items.iter().position(|(x, _)| x == b)?,
+            None => items.len(),
+        };
+        let prev = to.checked_sub(1).map(|i| items[i].1);
+        let next = items.get(to).map(|x| x.1);
+        let folder = if own.is_some() && (prev == Some(own) || next == Some(own)) {
+            own
+        } else {
+            match (prev, next) {
+                (Some(Some(a)), Some(Some(b))) if a == b => Some(a),
+                _ => None,
+            }
+        };
+        if to == from && folder == own {
+            return None;
+        }
+        items.insert(to, (g, folder));
+
+        let mut folders: Vec<Value> = vec![];
+        let mut run: Option<(Option<usize>, Vec<Value>)> = None;
+        for item in items.into_iter().map(Some).chain([None]) {
+            let key = item.as_ref().map(|(_, f)| *f);
+            if let Some((rf, ids)) = run.take_if(|(rf, _)| Some(*rf) != key) {
+                let mut folder = match rf {
+                    Some(fi) => self.guild_folders[fi].clone(),
+                    None => json!({"id": UNCATEGORIZED}),
+                };
+                folder["guild_ids"] = Value::Array(ids);
+                folders.push(folder);
+            }
+            if let Some((gid, f)) = item {
+                run.get_or_insert_with(|| (f, vec![])).1.push(Value::String(gid));
+            }
+        }
+        self.guild_folders = folders;
+        self.sort_guilds();
+        Some(Value::Array(self.guild_folders.clone()))
     }
 
     fn learn_user(&mut self, u: &RawUser) {
@@ -339,7 +449,10 @@ impl Model {
                 let voice_e2ee = if features.is_none() { existing.voice_e2ee } else { guild.voice_e2ee };
                 *existing = Guild { name, voice_e2ee, ..guild };
             }
-            None => self.snap.guilds.push(guild),
+            None => {
+                self.snap.guilds.push(guild);
+                self.sort_guilds();
+            }
         }
         for vs in g.voice_states {
             self.voice_state(Some(&g.id), vs);
@@ -513,6 +626,38 @@ mod tests {
             {"id": "1189375284394699999", "unavailable": true}],
           "rtc_regions": [{"id": "automatic", "name": "Automatic", "emoji": "🌐"}]
         })
+    }
+
+    #[test]
+    fn guild_order_and_moves() {
+        let g = |id: &str| json!({"id": id, "properties": {"name": id}});
+        let mut m = Model::default();
+        apply(&mut m, "READY", json!({"session_id": "s", "user": {"id": "1"},
+            "guilds": [g("e"), g("d"), g("c"), g("b"), g("a"), g("z")],
+            "user_settings": {"guild_folders": [
+                {"id": -1, "guild_ids": ["a", "b"]},
+                {"id": 1, "name": "F", "color": 5, "guild_ids": ["c", "d", "gone"]},
+                {"id": -1, "guild_ids": ["e"]}]}}));
+        let order = |m: &Model| m.snap.guilds.iter().map(|g| g.id.as_str()).collect::<Vec<_>>().join("");
+        // "z" is in no folder: first.
+        assert_eq!(order(&m), "zabcde");
+        // Between a guild outside folders and a folder: outside folders.
+        let f = m.move_guild("e", Some("c")).unwrap();
+        assert_eq!(order(&m), "zabecd");
+        assert_eq!(f, json!([{"id": -1, "guild_ids": ["z", "a", "b", "e"]},
+            {"id": 1, "name": "F", "color": 5, "guild_ids": ["c", "d", "gone"]}]));
+        // Between two guilds of a folder: joins it.
+        let f = m.move_guild("a", Some("d")).unwrap();
+        assert_eq!(order(&m), "zbecad");
+        assert_eq!(f[1]["guild_ids"], json!(["c", "a", "d", "gone"]));
+        // Next to its own folder: stays in it.
+        m.move_guild("c", None).unwrap();
+        assert_eq!(order(&m), "zbeadc");
+        assert_eq!(m.guild_folders[1]["guild_ids"], json!(["a", "d", "gone", "c"]));
+        assert_eq!(m.move_guild("z", Some("b")), None);
+        // The server's echo replaces the order.
+        apply(&mut m, "USER_SETTINGS_UPDATE", json!({"guild_folders": [{"id": -1, "guild_ids": ["e", "d", "c", "b", "a", "z"]}]}));
+        assert_eq!(order(&m), "edcbaz");
     }
 
     #[test]

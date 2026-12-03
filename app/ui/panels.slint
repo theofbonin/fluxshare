@@ -29,8 +29,13 @@ component IconButton inherits Rectangle {
     }
 }
 
+// Drag a server up or down to move it in the list.
 component GuildIcon inherits Rectangle {
     in property <GuildItem> guild;
+    in property <bool> drop-before;                // show the drop line above this icon
+    callback dragging(length);                     // vertical distance dragged so far
+    callback dropped();
+    callback drag-cancelled();
     property <bool> selected: UiState.selected-guild == guild.id;
     width: 44px;
     height: 44px;
@@ -38,22 +43,51 @@ component GuildIcon inherits Rectangle {
     border-width: 1px;
     border-color: selected ? Theme.highlight : Theme.border;
     background: selected ? Theme.accent : ta.has-hover ? Theme.selected : Theme.panel;
+    opacity: ta.dragged ? 0.5 : 1.0;
     Text {
         text: guild.initials;
         color: Theme.text;
         font-weight: 600;
     }
+    if root.drop-before: Rectangle {
+        y: -6px;
+        height: 3px;
+        border-radius: 2px;
+        background: Theme.highlight;
+    }
     ta := TouchArea {
-        mouse-cursor: pointer;
+        in-out property <bool> dragged;
+        mouse-cursor: self.dragged ? MouseCursor.grabbing : MouseCursor.pointer;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                self.dragged = false;
+            } else if (e.kind == PointerEventKind.up && self.dragged) {
+                root.dropped();
+            } else if (e.kind == PointerEventKind.cancel && self.dragged) {
+                self.dragged = false;
+                root.drag-cancelled();
+            }
+        }
+        moved => {
+            if (self.pressed && abs(self.mouse-y - self.pressed-y) > 8px) {
+                self.dragged = true;
+            }
+            if (self.dragged) {
+                root.dragging(self.mouse-y - self.pressed-y);
+            }
+        }
         clicked => {
-            UiState.add-server-open = false;
-            UiState.select-guild(guild.id);
+            if (!self.dragged) {
+                UiState.add-server-open = false;
+                UiState.select-guild(guild.id);
+            }
         }
     }
 }
 
-// "+" at the end of the server list: explains that servers are created/joined on Fluxer itself.
+// "+" at the end of the server list: create or join a server.
 component AddServerIcon inherits Rectangle {
+    in property <bool> drop-before;
     width: 44px;
     height: 44px;
     border-radius: 15px;
@@ -70,6 +104,12 @@ component AddServerIcon inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
+    if root.drop-before: Rectangle {
+        y: -6px;
+        height: 3px;
+        border-radius: 2px;
+        background: Theme.highlight;
+    }
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { UiState.add-server-open = !UiState.add-server-open; }
@@ -77,6 +117,7 @@ component AddServerIcon inherits Rectangle {
 }
 
 export component GuildBar inherits Rectangle {
+    property <int> drop: -1;                       // drag-and-drop target ("before index"), -1 = none
     width: 64px;
     background: Theme.bg;
     ScrollView {
@@ -84,8 +125,23 @@ export component GuildBar inherits Rectangle {
             padding: 10px;
             spacing: 8px;
             alignment: start;
-            for g in UiState.guilds: GuildIcon { guild: g; }
-            AddServerIcon { }
+            for g[i] in UiState.guilds: GuildIcon {
+                guild: g;
+                drop-before: root.drop == i;
+                // One slot = icon + spacing. Dropping "before index n" puts it last.
+                dragging(dy) => {
+                    root.drop = Math.round(dy / 52px) == 0 ? -1
+                        : Math.clamp(i + Math.round(dy / 52px) + (dy > 0 ? 1 : 0), 0, UiState.guilds.length);
+                }
+                dropped => {
+                    if (root.drop >= 0) {
+                        UiState.move-guild(g.id, root.drop);
+                    }
+                    root.drop = -1;
+                }
+                drag-cancelled => { root.drop = -1; }
+            }
+            AddServerIcon { drop-before: root.drop == UiState.guilds.length; }
         }
     }
 }

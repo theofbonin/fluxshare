@@ -74,7 +74,12 @@ export global UiState {
     in-out property <string> theme-error;
     callback apply-theme(int, bool, string, string);
     callback generate-theme(bool);
-    in-out property <bool> add-server-open;        // "+" info panel (create/join servers on the web)
+    in-out property <bool> add-server-open;        // "+" panel: create or join a server
+    in-out property <bool> add-server-busy;        // create/join request running
+    in-out property <string> add-server-error;
+    callback create-server(string);                // name
+    callback join-server(string);                  // invite link or code
+    callback move-guild(string, int);              // GuildItem.id, new place: before this index (length = last)
     in-out property <int> quality: 0;              // 0 = 720p30, 1 = 1080p30, 2 = 1080p60 (saved setting)
     in-out property <bool> sounds: true;           // "Notification sounds" (saved setting)
     in-out property <int> bitrate: 1;              // data use: 0 = lower, 1 = normal, 2 = higher (saved setting)

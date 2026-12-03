@@ -123,6 +123,12 @@ impl GatewayHandle {
         self.model.lock().unwrap().snap.clone()
     }
 
+    /// Moves a guild in the server list (before guild `before`, `None`: last) and returns the
+    /// `guild_folders` to save with [`crate::save_guild_folders`], or `None` if nothing changed.
+    pub fn move_guild(&self, id: &str, before: Option<&str>) -> Option<serde_json::Value> {
+        self.model.lock().unwrap().move_guild(id, before)
+    }
+
     /// Runs `f` on the current state under the lock, without cloning it. Keep `f` short: the
     /// gateway task waits for the lock.
     pub fn with_state<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> R {

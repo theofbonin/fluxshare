@@ -45,6 +45,8 @@ enum Internal {
     #[cfg(any(windows, target_os = "macos"))]
     SourcePreview(u64, String, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>),
     WatchEnded(u64),
+    /// A server was created or joined (its id).
+    GuildAdded(anyhow::Result<String>),
     /// Write the stream volumes changed since the last save.
     SaveVolumes,
 }
@@ -179,6 +181,10 @@ struct State {
     login_task: Option<JoinHandle<()>>,
     browser_login: Option<BrowserLogin>,
     mfa_ticket: Option<String>,
+    /// Signed-in token, for REST calls.
+    token: Option<String>,
+    /// Server just created/joined: select it once the gateway has it.
+    open_guild: Option<String>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     quality: Quality,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -240,6 +246,8 @@ impl Backend for RealBackend {
             login_task: None,
             browser_login: None,
             mfa_ticket: None,
+            token: None,
+            open_guild: None,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             quality: Quality::from_index(quality_setting()),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -334,6 +342,7 @@ impl State {
     async fn connect_gateway(&mut self, inst: &Instance, token: &str) {
         match fluxer_api::Gateway::connect(inst, token).await {
             Ok((gw, rx)) => {
+                self.token = Some(token.to_owned());
                 self.gw = Some(gw);
                 self.gw_rx = Some(rx);
                 let snap = self.snapshot();
@@ -373,6 +382,28 @@ impl State {
                 self.send_channels(&snap);
             }
             UiCommand::Join { guild_id, channel_id } => self.join(guild_id, channel_id).await,
+            UiCommand::CreateGuild(name) => {
+                let Some((inst, token)) = self.rest().await else { return };
+                self.add_guild(async move { fluxer_api::create_guild(&inst, &token, name.trim()).await });
+            }
+            UiCommand::JoinGuild(link) => {
+                let Some(code) = fluxer_api::invite_code(&link) else {
+                    return self.ui.send(Ev::GuildAddFailed(tr!("That doesn't look like an invite link.").into()));
+                };
+                let Some((inst, token)) = self.rest().await else { return };
+                self.add_guild(async move { fluxer_api::accept_invite(&inst, &token, &code).await });
+            }
+            UiCommand::MoveGuild { id, before } => {
+                let Some(folders) = self.gw.as_ref().and_then(|g| g.move_guild(&id, before.as_deref())) else { return };
+                self.send_guilds(&self.snapshot());
+                let Some((inst, token)) = self.rest().await else { return };
+                let ui = self.ui.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = fluxer_api::save_guild_folders(&inst, &token, &folders).await {
+                        ui.send(Ev::Error(tr!("Could not save the server order: {}", format!("{e:#}"))));
+                    }
+                });
+            }
             UiCommand::Leave => {
                 self.leave_voice().await;
                 self.ui.send(Ev::Left);
@@ -494,10 +525,25 @@ impl State {
                 self.gw = None; // dropping the last handle closes the gateway
                 self.gw_rx = None;
                 self.selected.clear();
+                self.token = None;
+                self.open_guild = None;
                 let _ = fluxer_api::clear_token();
                 self.ui.send(Ev::LoggedOut);
             }
         }
+    }
+
+    async fn rest(&mut self) -> Option<(Instance, String)> {
+        let token = self.token.clone()?;
+        Some((self.instance().await.ok()?, token))
+    }
+
+    /// Runs a create/join request; the result comes back as [`Internal::GuildAdded`].
+    fn add_guild(&self, req: impl std::future::Future<Output = anyhow::Result<String>> + Send + 'static) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Internal::GuildAdded(req.await));
+        });
     }
 
     // ---- login ----
@@ -651,7 +697,10 @@ impl State {
         if r.guilds || r.channels {
             gw.with_state(|snap| {
                 if r.guilds {
-                    if !snap.guilds.iter().any(|g| g.id == self.selected) {
+                    let known = |id: &String| snap.guilds.iter().any(|g| &g.id == id && !g.name.is_empty());
+                    if let Some(id) = self.open_guild.take_if(|id| known(id)) {
+                        self.selected = id;
+                    } else if !snap.guilds.iter().any(|g| g.id == self.selected) {
                         self.selected = snap.guilds.first().map(|g| g.id.clone()).unwrap_or_default();
                     }
                     self.send_guilds(snap);
@@ -872,6 +921,13 @@ impl State {
     async fn on_internal(&mut self, i: Internal) {
         match i {
             Internal::Token(t) => self.on_token(t).await,
+            Internal::GuildAdded(Ok(id)) => {
+                self.ui.send(Ev::GuildAdded);
+                self.open_guild = Some(id);
+                // Already known (e.g. joined a server we were in): select it now.
+                self.refresh(Refresh { guilds: true, ..Default::default() }).await;
+            }
+            Internal::GuildAdded(Err(e)) => self.ui.send(Ev::GuildAddFailed(format!("{e:#}"))),
             Internal::Mfa(ticket) => {
                 self.login_task = None;
                 self.mfa_ticket = Some(ticket);
