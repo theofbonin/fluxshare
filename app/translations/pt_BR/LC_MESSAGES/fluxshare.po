@@ -81,6 +81,15 @@ msgstr "Verificar"
 msgid "Back"
 msgstr "Voltar"
 
+msgid "Share selected audio"
+msgstr "Compartilhar áudio selecionado"
+
+msgid "Loading preview…"
+msgstr "Carregando prévia…"
+
+msgid "Preview unavailable"
+msgstr "Prévia indisponível"
+
 msgid "Include audio from"
 msgstr "Incluir áudio de"
 

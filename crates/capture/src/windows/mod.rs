@@ -6,7 +6,7 @@ mod priority;
 mod video;
 
 pub use audio::{
-    AudioCapture, capture_all_audio_except, capture_app_audio, list_audio_apps, playing_audio_apps,
+    AudioCapture, capture_all_audio_except, capture_app_audio, capture_apps_audio, list_audio_apps, playing_audio_apps,
 };
 pub use priority::set_streaming_priority;
 pub use video::{Capture, Source, list_sources, pick};
