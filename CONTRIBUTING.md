@@ -122,7 +122,7 @@ temp dir (needs network).
 Bump `version` in `Cargo.toml`, commit (`Release X.Y.Z`), push master, then start the **Release**
 workflow (`.github/workflows/release.yml`): Actions tab → Release → *Run workflow*, or
 `gh workflow run release.yml` (pushing the tag `vX.Y.Z` starts it too). It builds Linux and Windows
-on GitHub, updates the Flatpak repo and creates the pre-release `vX.Y.Z` with generated notes (edit
+on GitHub, updates the Flatpak repo and creates the release `vX.Y.Z` with generated notes (edit
 them afterwards). *What to build*:
 
 - `linux-windows` (default): no macOS, the fastest.

@@ -190,7 +190,7 @@ jobs:
           cd dist
           ls -la
           sha256sum * > SHA256SUMS
-          gh release create "$TAG" * --target "$GITHUB_SHA" --title "$TAG" --prerelease --generate-notes \
+          gh release create "$TAG" * --target "$GITHUB_SHA" --title "$TAG" --generate-notes \
             --notes "Windows code signing: [Code signing policy](https://github.com/$GH_REPO#code-signing-policy)"
 
   macos:
