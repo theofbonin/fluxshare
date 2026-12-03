@@ -1142,20 +1142,29 @@ impl State {
         #[cfg(windows)]
         capture::set_streaming_priority(true);
         let video = handle.clone();
-        let start = || cap.start(fps, move |f| {
-            let format = if f.bgra { PixelFormat::Bgra } else { PixelFormat::Bgrx };
-            video.push_video(&VideoFrame { width: f.width, height: f.height, stride: f.stride, data: f.data, format });
-        });
+        let start = move || {
+            cap.start(fps, move |f| {
+                let format = if f.bgra { PixelFormat::Bgra } else { PixelFormat::Bgrx };
+                video.push_video(&VideoFrame { width: f.width, height: f.height, stride: f.stride, data: f.data, format });
+            })?;
+            Ok::<_, anyhow::Error>(cap)
+        };
+        // ScreenCaptureKit waits synchronously for startCapture, and the backend runtime
+        // has only one async thread.
         #[cfg(target_os = "macos")]
-        let started = tokio::task::block_in_place(start);
+        let started = tokio::task::spawn_blocking(start).await
+            .map_err(anyhow::Error::from).and_then(|result| result);
         #[cfg(not(target_os = "macos"))]
         let started = start();
-        if let Err(e) = started {
-            #[cfg(windows)]
-            capture::set_streaming_priority(false);
-            call.stop_share().await;
-            return self.ui.send(Ev::Error(tr!("Capture failed: {}", format!("{e:#}"))));
-        }
+        let cap = match started {
+            Ok(cap) => cap,
+            Err(e) => {
+                #[cfg(windows)]
+                capture::set_streaming_priority(false);
+                call.stop_share().await;
+                return self.ui.send(Ev::Error(tr!("Capture failed: {}", format!("{e:#}"))));
+            }
+        };
         #[cfg(any(target_os = "linux", windows))]
         let audio = match start_audio(&audio_src, handle.clone()) {
             Some(Ok(a)) => Some(a),

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/fluxer-api", "crates/media", "crates/capture", "app"]
 
 [workspace.package]
-version = "0.9.6"
+version = "0.9.7"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
