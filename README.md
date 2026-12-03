@@ -147,21 +147,6 @@ in a terminal; Windows: debug logs need a debug build, see [CONTRIBUTING.md](CON
 Building from source, checks, translations and releases: [CONTRIBUTING.md](CONTRIBUTING.md).
 How the code is organized: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Code signing policy
-
-Windows releases are signed. Free code signing provided by [SignPath.io](https://about.signpath.io),
-certificate by [SignPath Foundation](https://signpath.org).
-
-- Committers and reviewers: [members of this repository](https://github.com/theofbonin/fluxshare/graphs/contributors)
-  ([@theofbonin](https://github.com/theofbonin)); every change from others is reviewed in a pull request.
-- Approvers: [@theofbonin](https://github.com/theofbonin) approves every signing request.
-- Only FluxShare's own `fluxshare.exe`, built from this repository by GitHub Actions, is signed.
-
-Privacy: this program will not transfer any information to other networked systems unless
-specifically requested by the user or the person installing or operating it. It connects only to
-Fluxer (what you log in to) and GitHub (update check, can be turned off); see
-[Privacy and your data](#privacy-and-your-data).
-
 ## License
 
 [GNU AGPL-3.0-or-later](LICENSE). Parts of the capture code are adapted from the official Fluxer app

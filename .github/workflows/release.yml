@@ -132,37 +132,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/fluxshare.exe "dist/fluxshare-${{ needs.check.outputs.version }}-windows-x64.exe"
-      # Code signing by SignPath Foundation (see CONTRIBUTING.md, "Windows code signing"). Skipped
-      # (unsigned .exe) on dry runs and until the repository variable SIGNPATH_ORGANIZATION_ID is set.
-      - uses: actions/upload-artifact@v4
-        id: unsigned
-        with:
-          name: windows-unsigned
-          path: dist/*.exe
-          if-no-files-found: error
-      - name: Sign (SignPath)
-        id: sign
-        if: needs.check.outputs.publish == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'fluxshare' }}
-          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
-          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          # Every release waits for a manual approval on signpath.io.
-          wait-for-completion-timeout-in-seconds: 7200
-          output-artifact-directory: signed
-          parameters: |
-            version: "${{ needs.check.outputs.version }}"
-      - name: Use the signed .exe
-        if: steps.sign.outcome == 'success'
-        shell: pwsh
-        run: |
-          $sig = Get-AuthenticodeSignature (Get-Item signed/*.exe)
-          if ($sig.Status -ne 'Valid') { throw "signed .exe has no valid signature: $($sig.Status)" }
-          Copy-Item signed/*.exe dist/ -Force
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -190,8 +159,7 @@ jobs:
           cd dist
           ls -la
           sha256sum * > SHA256SUMS
-          gh release create "$TAG" * --target "$GITHUB_SHA" --title "$TAG" --generate-notes \
-            --notes "Windows code signing: [Code signing policy](https://github.com/$GH_REPO#code-signing-policy)"
+          gh release create "$TAG" * --target "$GITHUB_SHA" --title "$TAG" --generate-notes
 
   macos:
     needs: check
