@@ -5,8 +5,8 @@ export struct MemberItem { id: string, name: string, live: bool, me: bool, watch
 // (who watches it), volume 0..100.
 export struct StreamItem { id: string, name: string, frame: image, info: string, warning: string, viewers: string, volume: float }
 export struct ChannelItem { id: string, name: string, members: [MemberItem] }
-export struct AudioAppItem { pid: int, name: string }
-export struct SourceItem { id: string, title: string }
+export struct AudioAppItem { pid: int, name: string, selected: bool }
+export struct SourceItem { id: string, title: string, preview: image, has-preview: bool, preview-pending: bool }
 export enum LoginStage { start, browser, mfa }
 
 // Single shared state + callbacks; Rust drives it from src/ui.rs.
@@ -40,9 +40,11 @@ export global UiState {
     in-out property <string> share-status;
     in-out property <bool> picking-audio;
     in-out property <[AudioAppItem]> audio-apps;
-    // Windows only: our own screen/window picker (Linux uses the portal's).
+    in-out property <int> selected-audio-count;
+    // Windows and macOS source picker (Linux uses the portal).
     in-out property <bool> picking-source;
     in-out property <string> source-title;
+    in-out property <bool> screen-sources;
     in-out property <[SourceItem]> sources;
     in-out property <bool> preview;                // self-preview of our share (saved setting)
     in-out property <image> preview-frame;
@@ -104,7 +106,8 @@ export global UiState {
     callback leave();
     callback share-screen();
     callback share-window();
-    callback pick-audio(int);                      // pid, -1 = no audio, -2 = all apps
+    callback toggle-audio-app(int, bool);          // row index and selection
+    callback pick-audio(int);                      // 0 = selected apps, -1 = no audio, -2 = all apps
     callback cancel-audio-pick();
     callback pick-source(string);                  // SourceItem.id
     callback cancel-source-pick();

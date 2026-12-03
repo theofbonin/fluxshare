@@ -40,8 +40,10 @@ enum Internal {
     Picked(u64, capture::SourceKind, anyhow::Result<capture::Capture>),
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     CaptureEnded(u64),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     SourcesListed(u64, capture::SourceKind, anyhow::Result<Vec<capture::Source>>),
+    #[cfg(any(windows, target_os = "macos"))]
+    SourcePreview(u64, String, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>),
     WatchEnded(u64),
     /// Write the stream volumes changed since the last save.
     SaveVolumes,
@@ -90,6 +92,8 @@ enum AudioSrc {
         #[cfg_attr(windows, allow(dead_code))] // Windows captures by process tree instead
         others: Vec<u32>,
     },
+    #[cfg(any(target_os = "linux", windows))]
+    SelectedApps { name: String, pids: Vec<u32> },
     /// Exactly these processes (the shared window's app before it plays anything).
     #[cfg(target_os = "linux")]
     Pids { name: String, pids: Vec<u32> },
@@ -97,6 +101,19 @@ enum AudioSrc {
 
 #[cfg(any(target_os = "linux", windows))]
 impl AudioSrc {
+    fn selected_apps(apps: &[capture::AudioApp], rows: &[u32]) -> Self {
+        let mut names: Vec<&str> = apps.iter().filter(|a| rows.contains(&a.pid))
+            .map(|a| a.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            return Self::None;
+        }
+        let pids = apps.iter().filter(|a| names.contains(&a.name.as_str()))
+            .map(|a| a.pid).collect();
+        Self::SelectedApps { name: names.join(", "), pids }
+    }
+
     fn app(apps: &[capture::AudioApp], name: &str) -> Self {
         let (mine, others): (Vec<_>, Vec<_>) = apps.iter().partition(|a| a.name == name);
         Self::App {
@@ -179,9 +196,11 @@ struct State {
     audio_apps: Vec<capture::AudioApp>,
     #[cfg(any(target_os = "linux", windows))]
     manual_window_audio: bool,
-    /// Windows: sources offered in our picker (kind, list), kept until the pick finishes.
+    /// Sources offered in our picker (kind, list), kept until the pick finishes.
     #[cfg(any(windows, target_os = "macos"))]
     sources: Option<(capture::SourceKind, Vec<capture::Source>)>,
+    #[cfg(any(windows, target_os = "macos"))]
+    source_previews: Option<JoinHandle<()>>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     share: Option<Share>,
     /// Watched streams, in the order they were added.
@@ -237,6 +256,8 @@ impl Backend for RealBackend {
             manual_window_audio: manual_window_audio(),
             #[cfg(any(windows, target_os = "macos"))]
             sources: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            source_previews: None,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             share: None,
             watching: Vec::new(),
@@ -366,10 +387,7 @@ impl State {
                     let src = match choice {
                         AudioChoice::None => AudioSrc::None,
                         AudioChoice::AllApps => AudioSrc::AllApps,
-                        AudioChoice::App(pid) => match self.audio_apps.iter().find(|a| a.pid == pid) {
-                            Some(a) => AudioSrc::app(&self.audio_apps, &a.name.clone()),
-                            None => AudioSrc::None,
-                        },
+                        AudioChoice::Apps(rows) => AudioSrc::selected_apps(&self.audio_apps, &rows),
                     };
                     self.start_share(cap, src).await;
                 }
@@ -380,6 +398,7 @@ impl State {
             UiCommand::ShareWindowAudio(_) | UiCommand::SetManualWindowAudio(_) => {}
             #[cfg(any(windows, target_os = "macos"))]
             UiCommand::PickSource(id) => {
+                self.stop_source_previews();
                 let (Some(epoch), Some((kind, list))) = (self.picking, &self.sources) else { return };
                 if list.iter().any(|s| s.id == id) {
                     self.spawn_pick(epoch, *kind, Some(id));
@@ -389,6 +408,7 @@ impl State {
             }
             #[cfg(any(windows, target_os = "macos"))]
             UiCommand::CancelSourcePick => {
+                self.stop_source_previews();
                 self.picking = None;
                 self.sources = None;
             }
@@ -772,6 +792,8 @@ impl State {
 
     /// Stops share and watch, leaves the LiveKit room and the voice channel.
     async fn leave_voice(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        self.stop_source_previews();
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             self.stop_share().await;
@@ -922,7 +944,6 @@ impl State {
                     // Whole screen, Linux: everything you hear except chat apps (others' voices) and us.
                     #[cfg(target_os = "linux")]
                     capture::SourceKind::Screen if !self.manual_window_audio => {
-                        save_restore_token(kind, cap.restore_token());
                         let apps = audio_apps(capture::list_audio_apps).await;
                         let voice: Vec<u32> = apps.iter().filter(|a| is_voice_app(a)).map(|a| a.pid).collect();
                         tracing::info!("screen audio: all apps except {voice:?}");
@@ -994,10 +1015,16 @@ impl State {
                     capture::SourceKind::Window | capture::SourceKind::Screen => self.offer_audio_picker(cap, kind).await,
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Internal::SourcesListed(epoch, kind, result) => {
                 if self.picking == Some(epoch) {
-                    self.offer_sources(kind, result);
+                    self.offer_sources(epoch, kind, result);
+                }
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            Internal::SourcePreview(epoch, id, frame) => {
+                if self.picking == Some(epoch) {
+                    self.ui.send(Ev::SourcePreview { id, frame });
                 }
             }
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -1028,10 +1055,7 @@ impl State {
         self.pending_window = None;
         let epoch = self.next_epoch();
         self.picking = Some(epoch);
-        #[cfg(windows)]
-        self.offer_sources(kind, capture::list_sources(kind));
-
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let tx = self.tx.clone();
             tokio::task::spawn_blocking(move || {
@@ -1040,15 +1064,11 @@ impl State {
             });
         }
         #[cfg(target_os = "linux")]
-        {
-            // Window shares always show the system picker; only screens reuse the last choice.
-            let token = if kind == capture::SourceKind::Screen { load_restore_token(kind) } else { None };
-            self.spawn_pick(epoch, kind, token);
-        }
+        self.spawn_pick(epoch, kind, None);
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    fn offer_sources(&mut self, kind: capture::SourceKind, result: anyhow::Result<Vec<capture::Source>>) {
+    fn offer_sources(&mut self, epoch: u64, kind: capture::SourceKind, result: anyhow::Result<Vec<capture::Source>>) {
         let list = match result {
             Ok(l) if !l.is_empty() => l,
             Ok(_) => {
@@ -1076,8 +1096,26 @@ impl State {
                 crate::backend::SourceInfo { id: s.id.clone(), title }
             })
             .collect();
+        let screens = kind == capture::SourceKind::Screen;
+        self.ui.send(Ev::Sources { title: title.into(), screens, sources });
+        if screens {
+            let ids: Vec<_> = list.iter().map(|source| source.id.clone()).collect();
+            let tx = self.tx.clone();
+            self.source_previews = Some(tokio::spawn(async move {
+                for id in ids {
+                    let frame = source_preview(&id).await;
+                    let _ = tx.send(Internal::SourcePreview(epoch, id, frame));
+                }
+            }));
+        }
         self.sources = Some((kind, list));
-        self.ui.send(Ev::Sources { title: title.into(), sources });
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn stop_source_previews(&mut self) {
+        if let Some(task) = self.source_previews.take() {
+            task.abort();
+        }
     }
 
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -1099,9 +1137,6 @@ impl State {
         // titled with the window title.
         #[cfg(target_os = "linux")]
         {
-            if kind == capture::SourceKind::Screen {
-                save_restore_token(kind, cap.restore_token());
-            }
             capture::add_media_titles(&mut apps).await;
             if kind == capture::SourceKind::Window
                 && let Some((win, mine)) = shared_window_pids(&cap, &apps).await
@@ -1185,7 +1220,9 @@ impl State {
         let mut status = status;
         #[cfg(any(target_os = "linux", windows))]
         match (has_audio, &audio_src) {
-            (true, AudioSrc::App { name, .. }) => status += &format!(" · {}", tr!("Audio: {}", name)),
+            (true, AudioSrc::App { name, .. } | AudioSrc::SelectedApps { name, .. }) => {
+                status += &format!(" · {}", tr!("Audio: {}", name));
+            }
             #[cfg(target_os = "linux")]
             (true, AudioSrc::Pids { name, .. }) => status += &format!(" · {}", tr!("Audio: {}", name)),
             (true, _) => status += &format!(" · {}", tr!("Audio: all apps")),
@@ -1506,6 +1543,40 @@ fn audio_row_label(apps: &[capture::AudioApp], name: &str) -> String {
 }
 
 /// Starts the audio capture for `src` feeding `share`; `None` for no audio.
+/// Take a single local frame using the same monitor and scaling as the actual share.
+#[cfg(any(windows, target_os = "macos"))]
+async fn source_preview(id: &str) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    let capture = capture::pick(capture::SourceKind::Screen, Some(id.to_owned())).await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        capture.set_max_size(320, 180);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tx = Some(tx);
+        capture.start(5, move |frame| {
+            if tx.is_none() { return; }
+            let (width, height, stride) = (frame.width as usize, frame.height as usize, frame.stride as usize);
+            if width == 0 || height == 0 || stride < width * 4 || frame.data.len() < stride * (height - 1) + width * 4 {
+                return;
+            }
+            // Windows can fall back to full-size frames if GPU scaling fails.
+            let scale = (320.0 / width as f64).min(180.0 / height as f64).min(1.0);
+            let thumb_width = ((width as f64 * scale) as usize).max(1);
+            let thumb_height = ((height as f64 * scale) as usize).max(1);
+            let mut pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(thumb_width as u32, thumb_height as u32);
+            for (y, dst) in pixels.make_mut_bytes().chunks_exact_mut(thumb_width * 4).enumerate() {
+                let offset = (y * height / thumb_height) * stride;
+                for (x, dst) in dst.chunks_exact_mut(4).enumerate() {
+                    let src = offset + (x * width / thumb_width) * 4;
+                    dst.copy_from_slice(&[frame.data[src + 2], frame.data[src + 1], frame.data[src], 255]);
+                }
+            }
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(pixels);
+            }
+        }).ok()?;
+        rx.recv_timeout(Duration::from_millis(1500)).ok()
+    }).await.ok().flatten()
+}
+
 #[cfg(any(target_os = "linux", windows))]
 fn start_audio(src: &AudioSrc, share: ShareHandle) -> Option<anyhow::Result<capture::AudioCapture>> {
     // push_audio re-chunks to 10 ms itself.
@@ -1524,6 +1595,7 @@ fn start_audio(src: &AudioSrc, share: ShareHandle) -> Option<anyhow::Result<capt
             capture::capture_all_audio_except(&exclude, push)
         }
         AudioSrc::AllApps => capture::capture_all_audio_except(&[me], push),
+        AudioSrc::SelectedApps { pids, .. } => capture::capture_apps_audio(pids, push),
         #[cfg(target_os = "linux")]
         AudioSrc::AllAppsExcept(skip) => {
             let exclude: Vec<u32> = skip.iter().copied().chain([me]).collect();
@@ -1547,8 +1619,7 @@ fn api_message(e: &anyhow::Error) -> String {
     }
 }
 
-// ---- portal restore tokens: ~/.config/fluxshare/restore-{screen,window} ----
-// (Windows: settings in %APPDATA%\fluxshare\; no restore tokens, our own picker is shown.)
+// ---- settings directory ----
 
 #[cfg(windows)]
 pub(crate) fn config_dir() -> Option<PathBuf> {
@@ -1562,15 +1633,6 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("fluxshare"))
-}
-
-#[cfg(target_os = "linux")]
-fn restore_path(kind: capture::SourceKind) -> Option<PathBuf> {
-    let name = match kind {
-        capture::SourceKind::Screen => "restore-screen",
-        capture::SourceKind::Window => "restore-window",
-    };
-    Some(config_dir()?.join(name))
 }
 
 // ---- settings: ~/.config/fluxshare/settings ----
@@ -1725,25 +1787,5 @@ fn save_setting_value(key: &str, value: &str) {
     text += &format!("{key}={value}\n");
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
         tracing::warn!("saving settings: {e}");
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn load_restore_token(kind: capture::SourceKind) -> Option<String> {
-    let t = std::fs::read_to_string(restore_path(kind)?).ok()?;
-    let t = t.trim();
-    (!t.is_empty()).then(|| t.to_owned())
-}
-
-/// Restore tokens are single use: save the new one after every pick.
-#[cfg(target_os = "linux")]
-fn save_restore_token(kind: capture::SourceKind, token: Option<String>) {
-    let Some(path) = restore_path(kind) else { return };
-    let res = match token {
-        Some(t) => path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, t)),
-        None => std::fs::remove_file(&path).or(Ok(())),
-    };
-    if let Err(e) = res {
-        tracing::warn!("restore token {}: {e}", path.display());
     }
 }

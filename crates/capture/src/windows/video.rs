@@ -144,7 +144,7 @@ fn capturable_window(hwnd: HWND) -> bool {
 }
 
 /// Opens the source `restore_token` (a [`Source::id`] from [`list_sources`]). Without a valid
-/// id, `Screen` falls back to the main monitor and `Window` fails.
+/// id, `Screen` defaults to the main monitor when no id was supplied.
 pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Capture> {
     ensure_mta();
     if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
@@ -155,11 +155,11 @@ pub async fn pick(kind: SourceKind, restore_token: Option<String>) -> Result<Cap
     let (item, id, pid): (GraphicsCaptureItem, String, u32) = match kind {
         SourceKind::Screen => {
             let mons = monitors();
-            let (mon, src) = mons
-                .iter()
-                .find(|(_, s)| s.id == token)
-                .or_else(|| mons.first())
-                .context("no monitor found")?;
+            let (mon, src) = if token.is_empty() {
+                mons.first()
+            } else {
+                mons.iter().find(|(_, s)| s.id == token)
+            }.context("the chosen monitor is gone")?;
             (unsafe { interop.CreateForMonitor(*mon) }?, src.id.clone(), 0)
         }
         SourceKind::Window => {

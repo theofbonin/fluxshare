@@ -7,9 +7,11 @@
 //! `capture_all_audio_except` uses EXCLUDE mode on our own process tree: everything except
 //! FluxShare (so watched streams never echo back).
 
+use std::collections::VecDeque;
 use std::mem::{ManuallyDrop, size_of};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::WAIT_OBJECT_0;
@@ -49,13 +51,24 @@ const CHANNELS: u16 = 2;
 /// a larger buffer = more latency).
 const BUFFER_HNS: i64 = 200_000;
 
-/// A running loopback capture. Dropping it stops the capture thread.
+/// One or more loopback streams and their optional output mixer.
 pub struct AudioCapture {
+    _mixer: Option<Mixer>,
+    _streams: Vec<Loopback>,
+}
+
+impl AudioCapture {
+    fn single(stream: Loopback) -> Self {
+        Self { _mixer: None, _streams: vec![stream] }
+    }
+}
+
+struct Loopback {
     stop: Arc<OwnedHandle>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl Drop for AudioCapture {
+impl Drop for Loopback {
     fn drop(&mut self) {
         let _ = unsafe { SetEvent(self.stop.0) };
         if let Some(t) = self.thread.take() {
@@ -120,7 +133,7 @@ pub fn capture_app_audio(pid: u32, on_pcm: impl FnMut(&[i16]) + Send + 'static) 
     if root != pid {
         tracing::debug!("audio root of {pid} is {root}");
     }
-    start(root, true, Box::new(on_pcm))
+    start(root, true, Box::new(on_pcm)).map(AudioCapture::single)
 }
 
 /// Captures everything except FluxShare's own process tree. Windows can exclude only one
@@ -133,12 +146,105 @@ pub fn capture_all_audio_except(
     if exclude_pids.iter().any(|&p| p != me) {
         tracing::warn!("Windows loopback can only exclude FluxShare itself; ignoring {exclude_pids:?}");
     }
-    start(me, false, Box::new(on_pcm))
+    start(me, false, Box::new(on_pcm)).map(AudioCapture::single)
+}
+
+/// Capture only the selected process trees. WASAPI exposes one include tree per client,
+/// so combine the streams before calling the consumer.
+pub fn capture_apps_audio(
+    pids: &[u32],
+    on_pcm: impl FnMut(&[i16]) + Send + 'static,
+) -> Result<AudioCapture> {
+    let me = std::process::id();
+    let procs = snapshot_processes();
+    let mut roots: Vec<_> = pids.iter().copied()
+        .map(|pid| resolve_audio_root_pid(&procs, pid, me))
+        .filter(|&root| root != me && !is_descendant(&procs, me, root) && !is_descendant(&procs, root, me))
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let roots: Vec<_> = roots.iter().copied()
+        .filter(|&root| !roots.iter().any(|&other| root != other && is_descendant(&procs, root, other)))
+        .collect();
+    match roots.as_slice() {
+        [] => bail!("no audio processes to capture"),
+        &[root] => return start(root, true, Box::new(on_pcm)).map(AudioCapture::single),
+        _ => {}
+    }
+
+    let mut streams = Vec::with_capacity(roots.len());
+    let mut inputs = Vec::with_capacity(roots.len());
+    for root in roots {
+        let input = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_SAMPLES)));
+        let queue = input.clone();
+        let stream = start(root, true, Box::new(move |pcm| {
+            let mut queue = queue.lock().unwrap();
+            let tail = &pcm[pcm.len().saturating_sub(MAX_BUFFERED_SAMPLES)..];
+            let excess = (queue.len() + tail.len()).saturating_sub(MAX_BUFFERED_SAMPLES);
+            queue.drain(..excess);
+            queue.extend(tail.iter().copied());
+        }))?;
+        streams.push(stream);
+        inputs.push(input);
+    }
+    let mixer = Mixer::start(inputs, on_pcm)?;
+    Ok(AudioCapture { _mixer: Some(mixer), _streams: streams })
+}
+
+const MIX_PERIOD: Duration = Duration::from_millis(10);
+const MIX_SAMPLES: usize = RATE as usize / 100 * CHANNELS as usize;
+const MAX_BUFFERED_SAMPLES: usize = 6 * MIX_SAMPLES;
+
+struct Mixer {
+    stop: mpsc::Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Mixer {
+    fn start(
+        inputs: Vec<Arc<Mutex<VecDeque<i16>>>>,
+        mut on_pcm: impl FnMut(&[i16]) + Send + 'static,
+    ) -> Result<Self> {
+        let (stop, stopped) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("fluxshare-loopback-mix".into()).spawn(move || {
+            let _mmcss = super::priority::mmcss_audio();
+            let mut next = Instant::now() + 2 * MIX_PERIOD;
+            let mut pcm = [0i16; MIX_SAMPLES];
+            while stopped.recv_timeout(next.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let mut sum = [0i32; MIX_SAMPLES];
+                for input in &inputs {
+                    let mut input = input.lock().unwrap();
+                    let available = input.len().min(MIX_SAMPLES);
+                    for (sample, value) in sum.iter_mut().zip(input.drain(..available)) {
+                        *sample = sample.saturating_add(i32::from(value));
+                    }
+                }
+                for (sample, value) in pcm.iter_mut().zip(sum) {
+                    *sample = value.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+                }
+                on_pcm(&pcm);
+                next += MIX_PERIOD;
+                if next <= Instant::now() {
+                    next = Instant::now() + MIX_PERIOD;
+                }
+            }
+        })?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 type OnPcm = Box<dyn FnMut(&[i16]) + Send>;
 
-fn start(pid: u32, include_tree: bool, on_pcm: OnPcm) -> Result<AudioCapture> {
+fn start(pid: u32, include_tree: bool, on_pcm: OnPcm) -> Result<Loopback> {
     let stop = Arc::new(OwnedHandle(unsafe { CreateEventW(None, true, false, None) }?));
     let (ready_tx, ready_rx) = mpsc::channel();
     let stop2 = stop.clone();
@@ -150,7 +256,7 @@ fn start(pid: u32, include_tree: bool, on_pcm: OnPcm) -> Result<AudioCapture> {
         }
     })?;
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(AudioCapture { stop, thread: Some(thread) }),
+        Ok(Ok(())) => Ok(Loopback { stop, thread: Some(thread) }),
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(e)

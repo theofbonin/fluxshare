@@ -52,14 +52,21 @@ component AudioPicker inherits Card {
             font-weight: 600;
         }
         if UiState.audio-apps.length > 0: ScrollView {
-            height: min(UiState.audio-apps.length * 38px - 6px, max(0px, root.height - 196px));
+            height: min(UiState.audio-apps.length * 38px - 6px, max(0px, root.height - 232px));
             VerticalLayout {
                 spacing: 6px;
-                for a in UiState.audio-apps: PickRow {
+                for a[i] in UiState.audio-apps: CheckBox {
+                    height: 32px;
                     text: a.name;
-                    clicked => { UiState.pick-audio(a.pid); }
+                    checked: a.selected;
+                    toggled => { UiState.toggle-audio-app(i, self.checked); }
                 }
             }
+        }
+        if UiState.audio-apps.length > 0: Button {
+            text: @tr("Share selected audio");
+            enabled: UiState.selected-audio-count > 0;
+            clicked => { UiState.pick-audio(0); }
         }
         PickRow {
             text: @tr("All apps");
@@ -87,12 +94,46 @@ component SourcePicker inherits Card {
             font-weight: 600;
         }
         ScrollView {
-            height: max(0px, min(UiState.sources.length * 38px - 6px, root.height - 120px, 360px));
+            height: max(0px, min(UiState.sources.length * (UiState.screen-sources ? 158px : 38px) - 6px, root.height - 120px, 360px));
             VerticalLayout {
                 spacing: 6px;
-                for src in UiState.sources: PickRow {
-                    text: src.title;
-                    clicked => { UiState.pick-source(src.id); }
+                for src in UiState.sources: Rectangle {
+                    height: UiState.screen-sources ? 152px : 32px;
+                    border-radius: 6px;
+                    background: source-touch.has-hover ? Theme.selected : Theme.surface;
+                    accessible-role: button;
+                    accessible-label: src.title;
+                    accessible-action-default => { UiState.pick-source(src.id); }
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 4px;
+                        if UiState.screen-sources: Rectangle {
+                            vertical-stretch: 1;
+                            if src.has-preview: Image {
+                                source: src.preview;
+                                image-fit: contain;
+                                width: 100%;
+                                height: 100%;
+                            }
+                            if !src.has-preview: Text {
+                                text: src.preview-pending ? @tr("Loading preview…") : @tr("Preview unavailable");
+                                color: Theme.muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: src.title;
+                            color: Theme.text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    source-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { UiState.pick-source(src.id); }
+                    }
                 }
             }
         }

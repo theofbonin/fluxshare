@@ -84,12 +84,30 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
     on!(on_leave, (), |app, s| Some(UiCommand::Leave));
     on!(on_share_screen, (), |app, s| Some(UiCommand::ShareScreen));
     on!(on_share_window, (), |app, s| Some(UiCommand::ShareWindow));
-    on!(on_pick_audio, (pid), |app, s| {
-        s.set_picking_audio(false);
-        let choice = match pid {
+    on!(on_toggle_audio_app, (row, selected), |app, s| {
+        let apps = s.get_audio_apps();
+        if let Ok(row) = usize::try_from(row)
+            && let Some(mut item) = apps.row_data(row)
+            && item.selected != selected
+        {
+            item.selected = selected;
+            apps.set_row_data(row, item);
+            s.set_selected_audio_count(s.get_selected_audio_count() + if selected { 1 } else { -1 });
+        }
+        None
+    });
+    on!(on_pick_audio, (mode), |app, s| {
+        let choice = match mode {
             -2 => AudioChoice::AllApps,
-            p => u32::try_from(p).map_or(AudioChoice::None, AudioChoice::App),
+            -1 => AudioChoice::None,
+            _ => {
+                let pids: Vec<_> = s.get_audio_apps().iter()
+                    .filter(|app| app.selected).map(|app| app.pid as u32).collect();
+                if pids.is_empty() { return; }
+                AudioChoice::Apps(pids)
+            }
         };
+        s.set_picking_audio(false);
         Some(UiCommand::ShareWindowAudio(choice))
     });
     on!(on_cancel_audio_pick, (), |app, s| {
@@ -104,11 +122,13 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
             return;
         }
         s.set_picking_source(false);
+        s.set_sources(ModelRc::default());
         Some(UiCommand::PickSource(id.to_string()))
     });
     #[cfg(any(windows, target_os = "macos"))]
     on!(on_cancel_source_pick, (), |app, s| {
         s.set_picking_source(false);
+        s.set_sources(ModelRc::default());
         Some(UiCommand::CancelSourcePick)
     });
     on!(on_stop_share, (), |app, s| Some(UiCommand::StopShare));
@@ -236,6 +256,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_settings_open(false);
             s.set_picking_audio(false);
             s.set_picking_source(false);
+            s.set_sources(ModelRc::default());
             s.set_sharing(false);
             s.set_preview_frame(Image::default());
             s.set_current_channel(SharedString::new());
@@ -281,6 +302,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_preview_frame(Image::default());
             s.set_picking_audio(false);
             s.set_picking_source(false);
+            s.set_sources(ModelRc::default());
         }
         BackendEvent::JoinRejected(error) => {
             s.set_joining(SharedString::new());
@@ -289,20 +311,36 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
         }
         BackendEvent::AudioApps(apps) => {
             let items: Vec<AudioAppItem> =
-                apps.into_iter().map(|a| AudioAppItem { pid: a.pid as i32, name: a.name.into() }).collect();
+                apps.into_iter().map(|a| AudioAppItem { pid: a.pid as i32, name: a.name.into(), selected: false }).collect();
+            s.set_selected_audio_count(0);
             s.set_audio_apps(ModelRc::new(VecModel::from(items)));
             s.set_settings_open(false);
             s.set_picking_audio(true);
         }
         #[cfg(any(windows, target_os = "macos"))]
-        BackendEvent::Sources { title, sources } => {
+        BackendEvent::Sources { title, screens, sources } => {
             let items: Vec<SourceItem> =
-                sources.into_iter().map(|x| SourceItem { id: x.id.into(), title: x.title.into() }).collect();
+                sources.into_iter().map(|x| SourceItem { id: x.id.into(), title: x.title.into(), preview_pending: screens, ..Default::default() }).collect();
+            s.set_screen_sources(screens);
             s.set_sources(ModelRc::new(VecModel::from(items)));
             s.set_source_title(title.into());
             s.set_settings_open(false);
             s.set_picking_source(true);
             SOURCES_SHOWN.with(|t| t.set(Some(std::time::Instant::now())));
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        BackendEvent::SourcePreview { id, frame } => {
+            if s.get_picking_source() {
+                let sources = s.get_sources();
+                if let Some((row, mut source)) = sources.iter().enumerate().find(|(_, source)| source.id == id.as_str()) {
+                    source.preview_pending = false;
+                    if let Some(frame) = frame {
+                        source.preview = Image::from_rgba8(frame);
+                        source.has_preview = true;
+                    }
+                    sources.set_row_data(row, source);
+                }
+            }
         }
         BackendEvent::ShareStarted { status } => {
             if !s.get_sharing() {
@@ -618,6 +656,70 @@ mod tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
             Ok(self.0.clone())
         }
+    }
+
+    #[test]
+    fn audio_picker_sends_only_checked_apps_on_confirmation() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window))).unwrap();
+        let app = AppWindow::new().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        install(&app, tx);
+        let show_audio_choices = || {
+            apply(&app, BackendEvent::AudioApps(
+                [10, 20, 30].into_iter().map(|pid| crate::backend::AudioAppInfo {
+                    pid, name: format!("App {pid}"),
+                }).collect(),
+            ));
+        };
+        let state = app.global::<UiState>();
+        show_audio_choices();
+        state.invoke_toggle_audio_app(0, true);
+        state.invoke_toggle_audio_app(1, true);
+        state.invoke_toggle_audio_app(0, false);
+        state.invoke_toggle_audio_app(2, true);
+        assert_eq!(state.get_selected_audio_count(), 2);
+        assert!(commands.try_recv().is_err());
+
+        state.invoke_pick_audio(0);
+        assert!(matches!(commands.try_recv(), Ok(UiCommand::ShareWindowAudio(
+            AudioChoice::Apps(pids)
+        )) if pids == [20, 30]));
+        assert!(!state.get_picking_audio());
+
+        show_audio_choices();
+        assert_eq!(state.get_selected_audio_count(), 0);
+        assert!(state.get_audio_apps().iter().all(|app| !app.selected));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn source_picker_matches_previews_to_monitors_and_clears_them_on_cancel() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window))).unwrap();
+        let app = AppWindow::new().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        install(&app, tx);
+        let state = app.global::<UiState>();
+        apply(&app, BackendEvent::Sources {
+            title: "Select a screen".into(),
+            screens: true,
+            sources: ["one", "two"].into_iter().map(|id| crate::backend::SourceInfo {
+                id: id.into(), title: format!("Screen {id}"),
+            }).collect(),
+        });
+        apply(&app, BackendEvent::SourcePreview {
+            id: "two".into(),
+            frame: Some(SharedPixelBuffer::new(16, 9)),
+        });
+        let sources = state.get_sources();
+        assert!(sources.row_data(0).unwrap().preview_pending);
+        assert!(sources.row_data(1).unwrap().has_preview);
+        assert!(!sources.row_data(1).unwrap().preview_pending);
+
+        state.invoke_cancel_source_pick();
+        assert!(matches!(commands.try_recv(), Ok(UiCommand::CancelSourcePick)));
+        assert_eq!(state.get_sources().row_count(), 0);
     }
 
     /// Renders the "watching" state offscreen: `cargo test -p fluxshare -- --ignored screenshot`.

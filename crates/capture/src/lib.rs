@@ -15,7 +15,7 @@ pub use linux::{
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    AudioCapture, Capture, Source, capture_all_audio_except, capture_app_audio, list_audio_apps,
+    AudioCapture, Capture, Source, capture_all_audio_except, capture_app_audio, capture_apps_audio, list_audio_apps,
     list_sources, pick, playing_audio_apps, set_streaming_priority,
 };
 

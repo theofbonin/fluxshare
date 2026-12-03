@@ -227,9 +227,12 @@ impl State {
             ])),
             UiCommand::ShareWindowAudio(choice) => {
                 let app = match choice {
-                    AudioChoice::App(4242) => Some("Firefox"),
-                    AudioChoice::App(5151) => Some("Spotify"),
-                    AudioChoice::App(_) => Some("mpv"),
+                    AudioChoice::Apps(pids) => match pids.as_slice() {
+                        [4242] => Some("Firefox"),
+                        [5151] => Some("Spotify"),
+                        [6060] => Some("mpv"),
+                        _ => Some("selected apps"),
+                    },
                     AudioChoice::AllApps => Some("all apps"),
                     AudioChoice::None => None,
                 };

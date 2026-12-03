@@ -165,13 +165,13 @@ pub enum UiCommand {
     Quit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioChoice {
     None,
     /// Every app except FluxShare.
     AllApps,
-    /// An app from [`BackendEvent::AudioApps`] (all processes with that app's name).
-    App(u32),
+    /// Selected rows from [`BackendEvent::AudioApps`].
+    Apps(Vec<u32>),
 }
 
 #[derive(Debug, Clone)]
@@ -203,7 +203,7 @@ pub struct AudioAppInfo {
     pub name: String,
 }
 
-/// A screen or window offered by our own picker (Windows; Linux uses the portal's).
+/// A screen or window offered by our own picker (Linux uses the portal).
 #[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
@@ -226,9 +226,11 @@ pub enum BackendEvent {
     Left,
     JoinRejected(String),
     AudioApps(Vec<AudioAppInfo>),
-    /// Windows: show our source picker.
+    /// Show our source picker.
     #[cfg(any(windows, target_os = "macos"))]
-    Sources { title: String, sources: Vec<SourceInfo> },
+    Sources { title: String, screens: bool, sources: Vec<SourceInfo> },
+    #[cfg(any(windows, target_os = "macos"))]
+    SourcePreview { id: String, frame: Option<SharedPixelBuffer<Rgba8Pixel>> },
     ShareStarted { status: String },
     /// New status line for the running share (e.g. the encoder changed).
     ShareStatus(String),
