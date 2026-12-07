@@ -1,0 +1,10 @@
+[Flatpak Ref]
+Name=io.github.theofbonin.FluxShare
+Branch=stable
+Title=FluxShare
+Url=https://theofbonin.github.io/fluxshare/repo/
+SuggestRemoteName=fluxshare
+RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
+IsRuntime=false
+Homepage=https://github.com/theofbonin/fluxshare
+GPGKey=mDMEawuPEBYJKwYBBAHaRw8BAQdANnpA8wQq/E48ctm/+73+KccprVj9z476WRET1r21Wf60NUZsdXhTaGFyZSBGbGF0cGFrIHJlcG8gPG5vcmVwbHlAdGhlb2Zib25pbi5naXRodWIuaW8+iJAEExYKADgWIQTuVuAomPtYSAtdu3jKsl20pSUqWgUCawuPEAIbAwULCQgHAgYVCgkICwIEFgIDAQIeAQIXgAAKCRDKsl20pSUqWguXAP9PHGxcnFLytHcrnjUWSvzT5tmipf/09/TvW4I+Fw1bxgEAmknhEwhmoY1JKL6jhX1Wuh1FA1994QXs5U4sSFvEIQI=
