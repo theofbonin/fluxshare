@@ -24,6 +24,9 @@ fn main() -> anyhow::Result<()> {
     let mock = has("--mock") || demo;
 
     let app = ui::AppWindow::new()?;
+    // Matches the .desktop file name, so the dock shows the FluxShare name and icon (Wayland/X11).
+    #[cfg(target_os = "linux")]
+    slint::set_xdg_app_id("io.github.theofbonin.FluxShare")?;
     let language = real::language_setting();
     i18n::apply(language); // after the window exists (slint), before any text is shown
     app.global::<ui::UiState>().set_language(language);
