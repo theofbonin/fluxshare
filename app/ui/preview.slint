@@ -8,9 +8,9 @@ export component SelfPreview inherits Rectangle {
     background: black;
     border-width: 1px;
     border-color: Theme.live;
-    init => { UiState.preview-resized(self.width / 1phx, self.height / 1phx); }
-    changed width => { UiState.preview-resized(self.width / 1phx, self.height / 1phx); }
-    changed height => { UiState.preview-resized(self.width / 1phx, self.height / 1phx); }
+    property <{ w: float, h: float }> pixels: { w: self.width / 1phx, h: self.height / 1phx };
+    init => { UiState.preview-resized(pixels.w, pixels.h); }
+    changed pixels => { UiState.preview-resized(pixels.w, pixels.h); }
     Image {
         x: 1px;
         y: 1px;

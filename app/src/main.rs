@@ -62,9 +62,9 @@ fn main() -> anyhow::Result<()> {
         done
     };
 
-    // Slint's software renderer breaks when the window moves to a monitor with a different scale
-    // (known upstream bug). Pin the scale once the window has its initial one; later monitor
-    // changes are then handled as plain resizes.
+    // Keep the software-renderer workaround off macOS: winit sends the new backing
+    // scale followed by a resize, and Slint needs both to preserve the window's size in points.
+    #[cfg(not(target_os = "macos"))]
     if std::env::var_os("SLINT_SCALE_FACTOR").is_none() {
         let weak = app.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_millis(1500), move || {
