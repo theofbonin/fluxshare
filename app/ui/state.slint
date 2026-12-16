@@ -32,6 +32,7 @@ export global UiState {
     in-out property <string> current-channel;     // joined channel id, "" = none
     in-out property <string> current-channel-name;
     in-out property <string> joining;             // channel id being joined, "" = none
+    in-out property <string> watch-after-join;    // live member selected in that channel
     in-out property <string> error-text;
 
     // sharing
@@ -117,7 +118,7 @@ export global UiState {
     callback pick-source(string);                  // SourceItem.id
     callback cancel-source-pick();
     callback stop-share();
-    callback watch(string);
+    callback watch(string, string);               // channel id, member identity
     callback stop-stream(string);                  // stop watching one stream (StreamItem.id)
     callback stream-volume-changed(string, float); // StreamItem.id, 0..100
     callback toggle-fullscreen();

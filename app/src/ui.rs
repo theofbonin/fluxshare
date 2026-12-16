@@ -103,7 +103,10 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         mark_joining(&s);
         Some(UiCommand::Join { guild_id: s.get_selected_guild().to_string(), channel_id: id.to_string() })
     });
-    on!(on_leave, (), |app, s| Some(UiCommand::Leave));
+    on!(on_leave, (), |app, s| {
+        s.set_watch_after_join(SharedString::new());
+        Some(UiCommand::Leave)
+    });
     on!(on_share_screen, (), |app, s| Some(UiCommand::ShareScreen));
     on!(on_share_window, (), |app, s| Some(UiCommand::ShareWindow));
     on!(on_toggle_audio_app, (row, selected), |app, s| {
@@ -154,7 +157,28 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         Some(UiCommand::CancelSourcePick)
     });
     on!(on_stop_share, (), |app, s| Some(UiCommand::StopShare));
-    on!(on_watch, (id), |app, s| {
+    on!(on_watch, (channel, id), |app, s| {
+        // A live member is also a shortcut back to the video view.
+        s.set_add_server_open(false);
+        s.set_settings_open(false);
+        if s.get_picking_audio() {
+            s.invoke_cancel_audio_pick();
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if s.get_picking_source() {
+            s.invoke_cancel_source_pick();
+        }
+        if !s.get_joining().is_empty() {
+            if s.get_joining() == channel {
+                s.set_watch_after_join(id);
+            }
+            return;
+        }
+        if s.get_current_channel() != channel {
+            s.set_watch_after_join(id);
+            s.invoke_join_channel(channel);
+            return;
+        }
         // Already watched: focus it (with several streams) instead.
         match stream_index(&s, &id) {
             None => Some(UiCommand::Watch(id.to_string())),
@@ -162,7 +186,6 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
                 if s.get_streams().row_count() > 1 {
                     s.set_focused(i as i32);
                 }
-                s.set_settings_open(false);
                 None
             }
         }
@@ -223,7 +246,10 @@ pub fn install(app: &AppWindow, tx: UnboundedSender<UiCommand>) {
         }
         Some(UiCommand::SetPreview(on))
     });
-    on!(on_logout, (), |app, s| Some(UiCommand::Logout));
+    on!(on_logout, (), |app, s| {
+        s.set_watch_after_join(SharedString::new());
+        Some(UiCommand::Logout)
+    });
 
     // Tile sizes: the backend ignores repeated ones.
     on!(on_tile_resized, (id, w, h), |app, s| {
@@ -282,7 +308,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_sharing(false);
             s.set_preview_frame(Image::default());
             s.set_current_channel(SharedString::new());
-            s.set_joining(SharedString::new());
+            finish_join(&s);
             s.set_selected_guild(SharedString::new());
             s.set_selected_guild_name(SharedString::new());
             s.set_guilds(ModelRc::default());
@@ -322,15 +348,18 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             refresh_guild_name(&s);
         }
         BackendEvent::Joined { channel_id, channel_name } => {
+            let pending = s.get_watch_after_join();
+            let requested = s.get_joining() == channel_id.as_str();
             s.set_current_channel(channel_id.into());
             s.set_current_channel_name(channel_name.into());
-            s.set_joining(SharedString::new());
-            mark_joining(&s);
+            finish_join(&s);
+            if requested && !pending.is_empty() {
+                s.invoke_watch(s.get_current_channel(), pending);
+            }
         }
         BackendEvent::Left => {
             end_watch(app);
-            s.set_joining(SharedString::new());
-            mark_joining(&s);
+            finish_join(&s);
             s.set_current_channel(SharedString::new());
             s.set_sharing(false);
             s.set_preview_frame(Image::default());
@@ -339,8 +368,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
             s.set_sources(ModelRc::default());
         }
         BackendEvent::JoinRejected(error) => {
-            s.set_joining(SharedString::new());
-            mark_joining(&s);
+            finish_join(&s);
             s.set_error_text(error.into());
         }
         BackendEvent::AudioApps(apps) => {
@@ -431,8 +459,7 @@ pub fn apply(app: &AppWindow, ev: BackendEvent) {
         BackendEvent::Error(e) => {
             s.set_login_busy(false);
             if !s.get_joining().is_empty() {
-                s.set_joining(SharedString::new());
-                mark_joining(&s);
+                finish_join(&s);
             }
             s.set_error_text(e.into());
         }
@@ -472,6 +499,12 @@ fn remove_stream(app: &AppWindow, id: &str) {
         s.set_focused(f - 1);
     }
     mark_watched(&s);
+}
+
+fn finish_join(s: &UiState) {
+    s.set_joining(SharedString::new());
+    s.set_watch_after_join(SharedString::new());
+    mark_joining(s);
 }
 
 /// Our own row in the channel being joined: greyed out, added if the server has not reported
@@ -689,6 +722,113 @@ mod tests {
     impl Platform for Offscreen {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
             Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn live_row_joins_then_watches_once_and_preserves_same_channel_focus() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        window.set_size(PhysicalSize::new(960, 600));
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        let app = AppWindow::new().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        install(&app, tx);
+        let s = app.global::<UiState>();
+        apply(&app, BackendEvent::LoggedIn { user_name: "Bob".into() });
+        apply(&app, BackendEvent::Channels {
+            guild_id: "g".into(),
+            channels: vec![ChannelInfo {
+                id: "c".into(), name: "General".into(),
+                members: vec![MemberInfo {
+                    id: "alice".into(), name: "Alice".into(), live: true, me: false, viewers: vec![],
+                }],
+            }],
+        });
+        app.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|r| { r.render(&mut vec![Rgb8Pixel::default(); 960 * 600], 960); });
+        let position = slint::LogicalPosition::new(120.0, 147.0);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        slint::platform::update_timers_and_animations();
+        assert!(matches!(commands.try_recv(), Ok(UiCommand::Join { guild_id, channel_id }) if guild_id == "g" && channel_id == "c"));
+        s.invoke_watch("c".into(), "alice".into());
+        assert!(commands.try_recv().is_err());
+        let joined = || apply(&app, BackendEvent::Joined { channel_id: "c".into(), channel_name: "General".into() });
+        joined();
+        assert!(matches!(commands.try_recv(), Ok(UiCommand::Watch(id)) if id == "alice"));
+        joined();
+        assert!(commands.try_recv().is_err());
+        s.invoke_watch("c".into(), "carol".into());
+        assert!(matches!(commands.try_recv(), Ok(UiCommand::Watch(id)) if id == "carol"));
+        for id in ["alice", "carol"] {
+            apply(&app, BackendEvent::WatchStarted { user_id: id.into(), name: id.into(), volume: 1.0 });
+        }
+        s.invoke_watch("c".into(), "carol".into());
+        assert_eq!(s.get_focused(), 1);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_or_unrelated_join_never_replays_a_live_click() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window))).unwrap();
+        let app = AppWindow::new().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        install(&app, tx);
+        let s = app.global::<UiState>();
+        s.set_selected_guild("g".into());
+        for event in [
+            BackendEvent::JoinRejected("denied".into()),
+            BackendEvent::Left,
+            BackendEvent::Error("timeout".into()),
+            BackendEvent::Joined { channel_id: "other".into(), channel_name: "Other".into() },
+            BackendEvent::LoggedOut,
+        ] {
+            s.set_current_channel("old".into());
+            s.invoke_watch("new".into(), "alice".into());
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::Join { channel_id, .. }) if channel_id == "new"));
+            apply(&app, event);
+            assert!(s.get_watch_after_join().is_empty());
+            s.invoke_join_channel("new".into());
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::Join { .. })));
+            apply(&app, BackendEvent::Joined { channel_id: "new".into(), channel_name: "New".into() });
+            assert!(commands.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn display_scale_changes_resize_video_and_preview_at_constant_logical_size() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        let app = AppWindow::new().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        install(&app, tx);
+        apply(&app, BackendEvent::LoggedIn { user_name: "Bob".into() });
+        apply(&app, BackendEvent::WatchStarted { user_id: "a".into(), name: "Alice".into(), volume: 1.0 });
+        app.global::<UiState>().set_preview(true);
+        app.global::<UiState>().set_sharing(true);
+        app.show().unwrap();
+        for scale in [2, 1, 2] {
+            window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale as f32 });
+            let (w, h) = (960 * scale, 600 * scale);
+            window.set_size(PhysicalSize::new(w, h));
+            slint::platform::update_timers_and_animations();
+            let mut buf = vec![Rgb8Pixel::default(); (w * h) as usize];
+            window.draw_if_needed(|r| { r.render(&mut buf, w as usize); });
+            slint::platform::update_timers_and_animations();
+            let (mut tile, mut preview) = (None, None);
+            while let Ok(cmd) = commands.try_recv() {
+                match cmd {
+                    UiCommand::TileSize { width, height, .. } => tile = Some((width, height)),
+                    UiCommand::PreviewSize { width, height } => preview = Some((width, height)),
+                    _ => {}
+                }
+            }
+            assert_eq!(tile, Some(((960 - 64 - 232) * scale, h)));
+            assert_eq!(preview, Some((240 * scale, 135 * scale)));
         }
     }
 

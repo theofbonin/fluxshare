@@ -148,7 +148,8 @@ export component GuildBar inherits Rectangle {
 
 component MemberRow inherits Rectangle {
     in property <MemberItem> m;
-    property <bool> watchable: m.live && !m.me;
+    in property <string> channel-id;
+    property <bool> watchable: m.live && !m.me && (UiState.joining == "" || UiState.joining == channel-id);
     height: 24px;
     border-radius: 7px;
     opacity: m.connecting ? 0.45 : 1.0;
@@ -184,7 +185,7 @@ component MemberRow inherits Rectangle {
     ta := TouchArea {
         enabled: watchable;
         mouse-cursor: watchable ? pointer : default;
-        clicked => { UiState.watch(m.id); }
+        clicked => { UiState.watch(channel-id, m.id); }
     }
 }
 
@@ -234,7 +235,7 @@ component ChannelRow inherits VerticalLayout {
             }
         }
     }
-    for m in ch.members: MemberRow { m: m; }
+    for m in ch.members: MemberRow { m: m; channel-id: ch.id; }
 }
 
 component VoicePanel inherits Rectangle {

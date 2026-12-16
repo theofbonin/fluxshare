@@ -219,8 +219,8 @@ msgstr "Entre em um canal de voz"
 msgid "You’re sharing live"
 msgstr "Você está transmitindo ao vivo"
 
-msgid "Choose a channel from the sidebar to share your screen or watch a live stream."
-msgstr "Escolha um canal na barra lateral para compartilhar sua tela ou assistir a uma transmissão ao vivo."
+msgid "Choose a channel to share your screen, or click a live member to join their channel and watch."
+msgstr "Escolha um canal para compartilhar sua tela ou clique em alguém ao vivo para entrar no canal e assistir."
 
 msgid "You can stop sharing from the voice controls in the sidebar."
 msgstr "Você pode parar de compartilhar pelos controles de voz na barra lateral."

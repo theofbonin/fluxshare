@@ -41,7 +41,8 @@ settings, is done in the official Fluxer app or website.
 **3. Create or join a server.** Click the **+** below your servers: type a name to create one, or
 paste an invite link to join one. Servers you are already in show up by themselves (Fluxer calls
 them communities). Drag a server up or down to reorder the list. Then pick a voice channel and click
-*Share screen* or *Share window*. To watch someone, click a member marked as live.
+*Share screen* or *Share window*. Click a member marked **LIVE** to join their voice channel and
+watch their stream. Switching channels ends any stream you're sharing in the previous channel.
 
 ![Creating or joining a server in FluxShare](docs/tutorial/4-add-server.png)
 ![FluxShare while sharing and watching](docs/ui.png)

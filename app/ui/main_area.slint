@@ -599,9 +599,10 @@ component StreamTile inherits Rectangle {
     property <int> moves;
     property <int> seen;
     background: black;
-    init => { UiState.tile-resized(root.stream.id, self.width / 1phx, self.height / 1phx); }
-    changed width => { UiState.tile-resized(root.stream.id, self.width / 1phx, self.height / 1phx); }
-    changed height => { UiState.tile-resized(root.stream.id, self.width / 1phx, self.height / 1phx); }
+    // Moving between displays can change the pixel count without changing the logical size.
+    property <{ w: float, h: float }> pixels: { w: self.width / 1phx, h: self.height / 1phx };
+    init => { UiState.tile-resized(root.stream.id, pixels.w, pixels.h); }
+    changed pixels => { UiState.tile-resized(root.stream.id, pixels.w, pixels.h); }
     Image {
         width: 100%;
         height: 100%;
@@ -870,7 +871,7 @@ export component MainArea inherits Rectangle {
                                 overflow: elide;
                             }
                             Text {
-                                text: UiState.joining != "" ? @tr("Waiting for the voice connection.") : UiState.current-channel == "" ? @tr("Choose a channel from the sidebar to share your screen or watch a live stream.") : UiState.sharing ? @tr("You can stop sharing from the voice controls in the sidebar.") : @tr("Start sharing below, or select a live member in the sidebar to watch their stream.");
+                                text: UiState.joining != "" ? @tr("Waiting for the voice connection.") : UiState.current-channel == "" ? @tr("Choose a channel to share your screen, or click a live member to join their channel and watch.") : UiState.sharing ? @tr("You can stop sharing from the voice controls in the sidebar.") : @tr("Start sharing below, or select a live member in the sidebar to watch their stream.");
                                 color: Theme.muted;
                                 wrap: word-wrap;
                             }
